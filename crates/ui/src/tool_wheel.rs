@@ -5,21 +5,62 @@
 use super::*;
 use std::f32::consts::{PI, TAU};
 
-/// Outer radius of the wheel, at 1× interface scale.
-const RADIUS: f32 = 100.;
-/// The ring of tool segments lies between these radii.
-const RING_OUTER: f32 = 94.;
-const RING_INNER: f32 = 40.;
-/// Radius of the hub that names the aimed tool.
-const HUB: f32 = 33.;
+/// Outer radius of the wheel for up to six tools, at 1× interface scale.
+const RADIUS: f32 = 106.;
+/// The ring of tool segments lies between these radii for up to six tools.
+const RING_OUTER: f32 = 100.;
+const RING_INNER: f32 = 45.;
+/// Radius of the hub that names the aimed tool, for up to six tools.
+const HUB: f32 = 39.;
 /// Width of the clear gap between neighboring segments.
 const GAP: f32 = 4.;
-/// Movement within this radius of the center chooses nothing.
-const DEAD_ZONE: f32 = 26.;
+/// Movement within this radius of the center chooses nothing, for up to six tools.
+const DEAD_ZONE: f32 = 28.;
 /// The `TabletEvent::buttons` bit of the pen's lower barrel button
 /// (BTN_STYLUS on Wayland, button 2 on X11, the barrel on Windows). The
 /// upper button erases.
 const WHEEL_PEN_BUTTON: u32 = 1;
+
+/// Wheel geometry at 1× interface scale, widening gently past six slots so
+/// segments, icons and the hub stay legible.
+#[derive(Clone, Copy, Debug)]
+struct WheelLayout {
+    radius: f32,
+    ring_outer: f32,
+    ring_inner: f32,
+    hub: f32,
+    dead_zone: f32,
+}
+impl WheelLayout {
+    fn for_count(count: usize) -> Self {
+        let extra = count.saturating_sub(6) as f32 * 4.;
+        Self {
+            radius: RADIUS + extra,
+            ring_outer: RING_OUTER + extra,
+            ring_inner: RING_INNER + extra * 0.85,
+            hub: HUB + extra * 0.65,
+            dead_zone: DEAD_ZONE + extra * 0.5,
+        }
+    }
+    #[cfg(test)]
+    fn ring_mid(self) -> f32 {
+        (self.ring_inner + self.ring_outer) / 2.
+    }
+    fn reached(self, distance: f32) -> bool {
+        distance >= self.ring_inner
+    }
+}
+
+/// The icon for a specific pen type across the toolbar, pen menu and wheel.
+pub(super) fn ink_tool_icon(tool: InkTool) -> Icon {
+    match tool {
+        InkTool::Ballpoint => Icon::Pen,
+        InkTool::Fountain => Icon::Fountain,
+        InkTool::Pencil => Icon::Pencil,
+        InkTool::Marker => Icon::Marker,
+        InkTool::Highlighter => Icon::Highlighter,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ToolWheel {
@@ -41,16 +82,43 @@ pub(super) enum WheelTool {
     Shapes,
     Text,
     Pan,
+    Ballpoint,
+    Fountain,
+    Pencil,
+    Marker,
+    Highlighter,
 }
 impl WheelTool {
-    /// Every tool the wheel can show, in the default order.
-    pub(super) const ALL: [Self; 6] = [
+    /// General tools the wheel can show, in their default order.
+    pub(super) const TOOLS: [Self; 6] = [
         Self::Pen,
         Self::Eraser,
         Self::Select,
         Self::Pan,
         Self::Text,
         Self::Shapes,
+    ];
+    /// Specific pen types the wheel can show, in pen-menu order.
+    pub(super) const PEN_TYPES: [Self; 5] = [
+        Self::Ballpoint,
+        Self::Fountain,
+        Self::Pencil,
+        Self::Marker,
+        Self::Highlighter,
+    ];
+    /// Every tool and pen type the wheel can show, in the default order.
+    pub(super) const ALL: [Self; 11] = [
+        Self::Pen,
+        Self::Eraser,
+        Self::Select,
+        Self::Pan,
+        Self::Text,
+        Self::Shapes,
+        Self::Ballpoint,
+        Self::Fountain,
+        Self::Pencil,
+        Self::Marker,
+        Self::Highlighter,
     ];
     /// The name saved in [`folio_app::Settings::wheel_tools`].
     pub(super) fn slug(self) -> &'static str {
@@ -61,6 +129,11 @@ impl WheelTool {
             Self::Shapes => "shapes",
             Self::Text => "text",
             Self::Pan => "pan",
+            Self::Ballpoint => "ballpoint",
+            Self::Fountain => "fountain",
+            Self::Pencil => "pencil",
+            Self::Marker => "marker",
+            Self::Highlighter => "highlighter",
         }
     }
     /// The saved tools, falling back to the defaults if fewer than two are
@@ -87,6 +160,11 @@ impl WheelTool {
             Self::Shapes => "wheel-shapes",
             Self::Text => "wheel-text",
             Self::Pan => "wheel-pan",
+            Self::Ballpoint => "wheel-ballpoint",
+            Self::Fountain => "wheel-fountain",
+            Self::Pencil => "wheel-pencil",
+            Self::Marker => "wheel-marker",
+            Self::Highlighter => "wheel-highlighter",
         }
     }
     pub(super) fn label(self) -> &'static str {
@@ -97,17 +175,80 @@ impl WheelTool {
             Self::Shapes => "Shapes",
             Self::Text => "Text",
             Self::Pan => "Pan",
+            Self::Ballpoint => "Ballpoint",
+            Self::Fountain => "Fountain",
+            Self::Pencil => "Pencil",
+            Self::Marker => "Marker",
+            Self::Highlighter => "Highlighter",
+        }
+    }
+    /// The specific pen type this slot switches to, if any.
+    pub(super) fn ink_tool(self) -> Option<InkTool> {
+        match self {
+            Self::Ballpoint => Some(InkTool::Ballpoint),
+            Self::Fountain => Some(InkTool::Fountain),
+            Self::Pencil => Some(InkTool::Pencil),
+            Self::Marker => Some(InkTool::Marker),
+            Self::Highlighter => Some(InkTool::Highlighter),
+            _ => None,
+        }
+    }
+    /// Icon representing this slot, given the current pen type and selection mode.
+    pub(super) fn icon(self, current_ink: InkTool, selection: Tool) -> Icon {
+        match self {
+            Self::Pen => ink_tool_icon(current_ink),
+            Self::Ballpoint => Icon::Pen,
+            Self::Fountain => Icon::Fountain,
+            Self::Pencil => Icon::Pencil,
+            Self::Marker => Icon::Marker,
+            Self::Highlighter => Icon::Highlighter,
+            Self::Eraser => Icon::Eraser,
+            Self::Select => {
+                if selection == Tool::Rectangle {
+                    Icon::Rectangle
+                } else {
+                    Icon::Lasso
+                }
+            }
+            Self::Shapes => Icon::Shapes,
+            Self::Text => Icon::Text,
+            Self::Pan => Icon::Hand,
         }
     }
     fn tool(self, selection: Tool) -> Tool {
         match self {
-            Self::Pen => Tool::Pen,
+            Self::Pen
+            | Self::Ballpoint
+            | Self::Fountain
+            | Self::Pencil
+            | Self::Marker
+            | Self::Highlighter => Tool::Pen,
             Self::Eraser => Tool::Eraser,
             Self::Select => selection,
             Self::Shapes => Tool::Shape,
             Self::Text => Tool::Text,
             Self::Pan => Tool::Hand,
         }
+    }
+    /// The slot representing the active tool, preferring a matching specific
+    /// pen type over the generic `Pen` slot when both are on the wheel.
+    pub(super) fn active_in(
+        tools: &[Self],
+        tool: Tool,
+        ink: InkTool,
+        selection: Tool,
+    ) -> Option<Self> {
+        if tool == Tool::Pen {
+            return tools
+                .iter()
+                .copied()
+                .find(|slot| slot.ink_tool() == Some(ink))
+                .or_else(|| tools.iter().copied().find(|&slot| slot == Self::Pen));
+        }
+        tools
+            .iter()
+            .copied()
+            .find(|slot| slot.ink_tool().is_none() && slot.tool(selection) == tool)
     }
 }
 
@@ -116,7 +257,8 @@ impl WheelTool {
 pub(super) fn aim(offset: (f32, f32), scale: f32, count: usize) -> Option<(usize, f32)> {
     let (x, y) = offset;
     let distance = x.hypot(y);
-    if distance < DEAD_ZONE * scale || count == 0 {
+    let dead_zone = WheelLayout::for_count(count).dead_zone;
+    if distance < dead_zone * scale || count == 0 {
         return None;
     }
     let slot = (pointing(offset) / TAU * count as f32).round() as usize % count;
@@ -130,10 +272,6 @@ fn slot_angle(index: usize, count: usize) -> f32 {
 /// around its angle.
 fn pointing((x, y): (f32, f32)) -> f32 {
     x.atan2(-y).rem_euclid(TAU)
-}
-/// The pointer has reached the ring of tool segments.
-fn reached(distance: f32) -> bool {
-    distance >= RING_INNER
 }
 
 /// A change of the wheel's barrel button between two tablet frames.
@@ -155,8 +293,8 @@ pub(super) fn barrel(previous: u32, buttons: u32) -> Option<Barrel> {
 
 /// Where the wheel is drawn for a pointer at `at`: there, unless that would
 /// put part of the wheel outside the window.
-fn placement(at: Point<Pixels>, window: Size<Pixels>, scale: f32) -> Point<Pixels> {
-    let reach = RADIUS * scale + 8.;
+fn placement(at: Point<Pixels>, window: Size<Pixels>, scale: f32, radius: f32) -> Point<Pixels> {
+    let reach = radius * scale + 8.;
     let clamp = |value: Pixels, size: Pixels| {
         let value = f32::from(value);
         let size = f32::from(size);
@@ -260,19 +398,22 @@ impl NotesView {
         } else {
             self.canvas_bounds.map_or(pointer, |b| b.center())
         };
-        let center = placement(at, window.viewport_size(), scale);
+        let tools = self.wheel_tools();
+        let layout = WheelLayout::for_count(tools.len());
+        let center = placement(at, window.viewport_size(), scale, layout.radius);
         self.tool_wheel = Some(ToolWheel {
             center,
             aimed: None,
             pointing: None,
             keyboard: false,
         });
-        let tools = self.wheel_tools();
-        let current = tools
-            .iter()
-            .copied()
-            .find(|slot| slot.tool(self.selection_tool) == self.controller.tool)
-            .unwrap_or(tools[0]);
+        let current = WheelTool::active_in(
+            &tools,
+            self.controller.tool,
+            self.controller.style.tool,
+            self.selection_tool,
+        )
+        .unwrap_or(tools[0]);
         self.focus.focus(window);
         self.menu_focus = Some(current.key().into());
         cx.notify();
@@ -284,6 +425,14 @@ impl NotesView {
         if !self.controller.read_only()
             || matches!(tool, Tool::Hand | Tool::Lasso | Tool::Rectangle)
         {
+            if let Some(ink) = slot.ink_tool() {
+                if ink == InkTool::Highlighter
+                    && self.controller.style.tool != InkTool::Highlighter
+                {
+                    self.writing_style = Some(self.controller.style.clone());
+                }
+                self.controller.set_ink_tool(ink);
+            }
             self.select_tool(tool);
         }
         self.focus.focus(window);
@@ -327,30 +476,27 @@ impl NotesView {
         };
         let theme = Theme::new(&self.controller.settings);
         let scale = self.controller.settings.ui_scale;
-        // The wheel grows into place through its paint effect.
-        let size = scale;
-        let radius = RADIUS * size;
-        let (inner, outer) = (RING_INNER * size, RING_OUTER * size);
-        let ring = (inner + outer) / 2.;
-        let slot_size = outer - inner - 2. * GAP * size;
-        let hub = HUB * size;
-        let pen_icon = match self.controller.style.tool {
-            InkTool::Pencil => Icon::Pencil,
-            InkTool::Marker => Icon::Marker,
-            InkTool::Highlighter => Icon::Highlighter,
-            _ => Icon::Pen,
-        };
-        let select_icon = if self.selection_tool == Tool::Rectangle {
-            Icon::Rectangle
-        } else {
-            Icon::Lasso
-        };
         let tools = self.wheel_tools();
         let count = tools.len();
-        let current = tools
-            .iter()
-            .copied()
-            .find(|slot| slot.tool(self.selection_tool) == self.controller.tool);
+        let layout = WheelLayout::for_count(count);
+        // The wheel grows into place through its paint effect.
+        let size = scale;
+        let radius = layout.radius * size;
+        let (inner, outer) = (layout.ring_inner * size, layout.ring_outer * size);
+        let ring = (inner + outer) / 2.;
+        let gap = GAP * size;
+        let radial = outer - inner - 2. * gap;
+        let chord = 2. * ring * (PI / count.max(2) as f32).sin() - gap;
+        let slot_size = radial.min(chord).max(24. * size);
+        let icon_size = if count > 8 { 20. * size } else { 22. * size };
+        let hub = layout.hub * size;
+        let current_ink = self.controller.style.tool;
+        let current = WheelTool::active_in(
+            &tools,
+            self.controller.tool,
+            current_ink,
+            self.selection_tool,
+        );
         let hovers: Vec<f32> = tools
             .iter()
             .map(|slot| self.motion.borrow_mut().hover_value(slot.key()))
@@ -405,14 +551,7 @@ impl NotesView {
                     }
                 }),
             });
-            let kind = match slot {
-                WheelTool::Pen => pen_icon,
-                WheelTool::Eraser => Icon::Eraser,
-                WheelTool::Select => select_icon,
-                WheelTool::Shapes => Icon::Shapes,
-                WheelTool::Text => Icon::Text,
-                WheelTool::Pan => Icon::Hand,
-            };
+            let kind = slot.icon(current_ink, self.selection_tool);
             let color = if !enabled {
                 theme.muted
             } else if lit > 0.5 {
@@ -428,7 +567,7 @@ impl NotesView {
                     slot.key(),
                     slot.label(),
                     icon(kind, color)
-                        .size(px(22. * size))
+                        .size(px(icon_size))
                         .when(!enabled, |icon| icon.opacity(0.5))
                         .into_any_element(),
                     active,
@@ -477,7 +616,6 @@ impl NotesView {
                 },
             )
         });
-        let gap = GAP * size;
         let painted = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -528,10 +666,13 @@ impl NotesView {
             .flex_col()
             .items_center()
             .justify_center()
+            .px_1()
             .child(
                 div()
-                    .text_sm()
+                    .when(name.len() > 8, |d| d.text_xs())
+                    .when(name.len() <= 8, |d| d.text_sm())
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_align(TextAlign::Center)
                     .text_color(rgb(theme.ink))
                     .child(name),
             )
@@ -592,10 +733,11 @@ impl NotesView {
                         f32::from(event.position.y - wheel.center.y),
                     );
                     let tools = this.wheel_tools();
+                    let layout = WheelLayout::for_count(tools.len());
                     match aim(offset, scale, tools.len()) {
                         Some((slot, distance))
-                            if reached(distance)
-                                && distance <= RADIUS
+                            if layout.reached(distance)
+                                && distance <= layout.radius
                                 && this.wheel_slot_enabled(tools[slot]) =>
                         {
                             this.choose_wheel_tool(tools[slot], window, cx)
@@ -636,11 +778,12 @@ mod tests {
     use core::prelude::v1::test;
     #[test]
     fn pointer_direction_aims_at_the_tool_in_that_direction() {
+        let base = WheelLayout::for_count(4);
         // Within the dead zone nothing is aimed at.
         assert_eq!(aim((10., -10.), 1., 4), None);
         // Straight up is the first tool; the ring is reached further out.
         assert_eq!(aim((0., -30.), 1., 4), Some((0, 30.)));
-        assert!(!reached(30.) && reached(60.));
+        assert!(!base.reached(30.) && base.reached(60.));
         // Clockwise sectors split evenly among however many tools there are.
         let slot = |offset, count| aim(offset, 1., count).unwrap().0;
         let right_up = (60., -35.);
@@ -649,10 +792,11 @@ mod tests {
         assert_eq!([3, 4, 6].map(|count| slot(left_up, count)), [0, 3, 5]);
         assert_eq!([3, 4, 6].map(|count| slot((50., 30.), count)), [1, 1, 2]);
         assert_eq!([3, 4, 6].map(|count| slot((-60., 20.), count)), [2, 3, 4]);
-        // Each tool's angle lies inside its own sector.
-        for count in 2..=6 {
+        // Each tool's angle lies inside its own sector, up to every tool and pen type.
+        for count in 2..=WheelTool::ALL.len() {
+            let mid = WheelLayout::for_count(count).ring_mid();
             for index in 0..count {
-                let point = polar(point(px(0.), px(0.)), 60., slot_angle(index, count));
+                let point = polar(point(px(0.), px(0.)), mid, slot_angle(index, count));
                 let offset = (f32::from(point.x), f32::from(point.y));
                 assert_eq!(slot(offset, count), index);
             }
@@ -674,10 +818,54 @@ mod tests {
             ]
         );
         assert_eq!(
-            WheelTool::from_slugs(&slugs(&["text", "typo", "pan", "text"])),
-            [WheelTool::Text, WheelTool::Pan]
+            WheelTool::from_slugs(&slugs(&[
+                "ballpoint",
+                "typo",
+                "highlighter",
+                "eraser",
+                "ballpoint",
+                "fountain",
+                "pencil",
+                "marker",
+            ])),
+            [
+                WheelTool::Ballpoint,
+                WheelTool::Highlighter,
+                WheelTool::Eraser,
+                WheelTool::Fountain,
+                WheelTool::Pencil,
+                WheelTool::Marker,
+            ]
         );
         assert_eq!(WheelTool::from_slugs(&slugs(&["shapes"])), defaults);
+        // Specific pen types take precedence over the generic Pen slot when active.
+        let mixed = [
+            WheelTool::Pen,
+            WheelTool::Highlighter,
+            WheelTool::Pencil,
+            WheelTool::Eraser,
+        ];
+        assert_eq!(
+            WheelTool::active_in(&mixed, Tool::Pen, InkTool::Highlighter, Tool::Lasso),
+            Some(WheelTool::Highlighter)
+        );
+        assert_eq!(
+            WheelTool::active_in(&mixed, Tool::Pen, InkTool::Ballpoint, Tool::Lasso),
+            Some(WheelTool::Pen)
+        );
+        assert_eq!(
+            WheelTool::active_in(&mixed, Tool::Eraser, InkTool::Highlighter, Tool::Lasso),
+            Some(WheelTool::Eraser)
+        );
+        let pen_types_only = [WheelTool::Ballpoint, WheelTool::Fountain, WheelTool::Eraser];
+        assert_eq!(
+            WheelTool::active_in(&pen_types_only, Tool::Pen, InkTool::Marker, Tool::Lasso),
+            None
+        );
+        assert_eq!(
+            WheelTool::active_in(&pen_types_only, Tool::Pen, InkTool::Fountain, Tool::Lasso),
+            Some(WheelTool::Fountain)
+        );
         // Every wheel tool has a saved name the app crate knows.
         let names: Vec<_> = WheelTool::ALL.map(WheelTool::slug).into();
         assert_eq!(names, folio_app::WHEEL_TOOLS);
@@ -685,16 +873,24 @@ mod tests {
     #[test]
     fn wheel_stays_inside_the_window() {
         let window = size(px(800.), px(600.));
-        let center = placement(point(px(5.), px(590.)), window, 1.);
-        assert_eq!(center, point(px(108.), px(492.)));
+        let base = WheelLayout::for_count(4).radius;
+        let center = placement(point(px(5.), px(590.)), window, 1., base);
+        assert_eq!(center, point(px(base + 8.), px(600. - base - 8.)));
         assert_eq!(
-            placement(point(px(400.), px(300.)), window, 1.),
+            placement(point(px(400.), px(300.)), window, 1., base),
             point(px(400.), px(300.))
+        );
+        // A wider wheel with many tools and pen types also stays inside the window.
+        let wide = WheelLayout::for_count(WheelTool::ALL.len()).radius;
+        assert!(wide > base);
+        assert_eq!(
+            placement(point(px(5.), px(590.)), window, 1., wide),
+            point(px(wide + 8.), px(600. - wide - 8.))
         );
         // A window smaller than the wheel centers it.
         let tiny = size(px(120.), px(120.));
         assert_eq!(
-            placement(point(px(0.), px(0.)), tiny, 1.),
+            placement(point(px(0.), px(0.)), tiny, 1., base),
             point(px(60.), px(60.))
         );
     }

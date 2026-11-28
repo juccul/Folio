@@ -364,6 +364,7 @@ impl NotesView {
         depth: usize,
         details: &folio_app::FolderDetails,
         collapsed: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::new(&self.controller.settings);
@@ -416,9 +417,10 @@ impl NotesView {
                     })
                     .child(name),
             );
+        let control_key = format!("folder-{id}");
         let open = self
             .control(
-                format!("folder-{id}"),
+                control_key.clone(),
                 path.clone(),
                 content.into_any_element(),
                 active,
@@ -436,8 +438,10 @@ impl NotesView {
             .when(nested, |d| d.px_2())
             .justify_start()
             .rounded_none()
+            .border_0()
             .bg(transparent_black())
-            // The row draws the hover for all of it.
+            // The row draws the hover, active and focus highlight for all of it.
+            .focus(|s| s)
             .tint_from_parent()
             .on_pointer_drag(cx.listener(move |this, event: &DragEvent, _, cx| {
                 let y = f32::from(event.position.y);
@@ -447,6 +451,7 @@ impl NotesView {
                     DragPhase::Up => this.drop_folder(event.cancelled, cx),
                 }
             }));
+        let focused = self.accessibility.is_focused(&control_key, window);
         let row = div()
             .id(SharedString::from(format!("folder-row-{id}")))
             .flex()
@@ -454,6 +459,12 @@ impl NotesView {
             .h(rems(2.75))
             .items_center()
             .ml(px(visual_depth as f32 * FOLDER_INDENT))
+            .border_1()
+            .border_color(if focused {
+                rgb(theme.ring)
+            } else {
+                rgba(0)
+            })
             .rounded(px(theme.radius))
             .relative()
             // In a folder's Trash the Trash filter carries the highlight; the
@@ -604,7 +615,7 @@ impl NotesView {
                     move |this, _, _| this.controller.filter = filter,
                 )
                 .w_full()
-                .h(px(44.))
+                .h(rems(2.75))
                 .justify_start()
                 .px_3()
                 .bg(theme.tint(if active { 1. } else { 0. }))
@@ -617,10 +628,9 @@ impl NotesView {
         }
         let mut folders = div()
             .id("notebook-list")
-            .flex_1()
-            .min_h_0()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_1()
             .px_3()
             // Rows below an opening or closing folder glide aside. Coming
@@ -657,7 +667,7 @@ impl NotesView {
         if !rows.is_empty() {
             folders = folders.child(
                 uniform_list(
-                    "folder-rows",
+                    "folder-list",
                     rows.len(),
                     cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         let theme = Theme::new(&this.controller.settings);
@@ -724,6 +734,7 @@ impl NotesView {
                                     *depth,
                                     &details[&folder.id],
                                     collapsed.contains(&folder.id),
+                                    window,
                                     cx,
                                 ))
                             })
@@ -735,9 +746,7 @@ impl NotesView {
                         rendered
                     }),
                 )
-                .track_scroll(self.folder_scroll.clone())
-                .flex_1()
-                .min_h_0(),
+                .flex_shrink_0(),
             );
         }
         if self.controller.notebooks.is_empty() {
@@ -750,23 +759,23 @@ impl NotesView {
                     .child("Keep related documents together."),
             );
         }
-        div()
-            .w(rems(13.5))
-            .max_w(relative(0.27))
-            .h_full()
-            .flex_shrink_0()
+        // Filters and folders share one scroll viewport so the matched
+        // selection highlight glides freely between a section and a folder
+        // without being clipped at the Folders boundary.
+        let nav = div()
             .flex()
+            .flex_1()
+            .min_h_0()
             .flex_col()
             .gap_5()
-            // Nothing scrolls behind the library sidebar, so it needs no blur.
-            .glass_fill_at(theme, theme.sidebar, theme.glass_opacity, 0.)
-            .border_r_1()
-            .border_color(theme.border)
             .pt_5()
+            .pb_3()
+            .track_scroll(self.folder_scroll.clone())
             .child(filters)
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .px_5()
@@ -790,7 +799,19 @@ impl NotesView {
                         .size(rems(1.875)),
                     ),
             )
-            .child(folders)
+            .child(folders);
+        div()
+            .w(rems(13.5))
+            .max_w(relative(0.27))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            // Nothing scrolls behind the library sidebar, so it needs no blur.
+            .glass_fill_at(theme, theme.sidebar, theme.glass_opacity, 0.)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(nav)
             .child(
                 // The same inset as the navigation above, so the icons line up.
                 div()
@@ -2307,12 +2328,7 @@ impl NotesView {
         if matches!(self.controller.tool, Tool::Lasso | Tool::Rectangle) {
             self.selection_tool = self.controller.tool;
         }
-        let pen_icon = match self.controller.style.tool {
-            InkTool::Pencil => Icon::Pencil,
-            InkTool::Marker => Icon::Marker,
-            InkTool::Highlighter => Icon::Highlighter,
-            _ => Icon::Pen,
-        };
+        let pen_icon = tool_wheel::ink_tool_icon(self.controller.style.tool);
         let selected_pen = self.controller.tool == Tool::Pen;
         let selected_selection = matches!(self.controller.tool, Tool::Lasso | Tool::Rectangle);
         let selection_icon = if self.selection_tool == Tool::Rectangle {

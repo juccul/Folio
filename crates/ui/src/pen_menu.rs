@@ -171,7 +171,7 @@ impl NotesView {
                 );
                 for (id, label, tool, kind) in [
                     ("ballpoint", "Ballpoint", InkTool::Ballpoint, Icon::Pen),
-                    ("fountain", "Fountain", InkTool::Fountain, Icon::Pen),
+                    ("fountain", "Fountain", InkTool::Fountain, Icon::Fountain),
                     ("pencil", "Pencil", InkTool::Pencil, Icon::Pencil),
                     ("marker", "Marker", InkTool::Marker, Icon::Marker),
                     (

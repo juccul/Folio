@@ -35,8 +35,20 @@ pub const PAD_ACTIONS: [(&str, &str); 8] = [
     ("previous-page", "Previous page"),
     ("next-page", "Next page"),
 ];
-/// Tools the tool wheel can show, as saved slugs, in their default order.
-pub const WHEEL_TOOLS: [&str; 6] = ["pen", "eraser", "select", "pan", "text", "shapes"];
+/// Tools and pen types the tool wheel can show, as saved slugs, in their default order.
+pub const WHEEL_TOOLS: [&str; 11] = [
+    "pen",
+    "eraser",
+    "select",
+    "pan",
+    "text",
+    "shapes",
+    "ballpoint",
+    "fountain",
+    "pencil",
+    "marker",
+    "highlighter",
+];
 /// The wheel shows at least this many tools.
 pub const MIN_WHEEL_TOOLS: usize = 2;
 /// Pad buttons beyond this are not configurable.
@@ -464,12 +476,36 @@ mod tests {
         assert_eq!(legacy.wheel_tools, fresh.wheel_tools);
         assert!(legacy.barrel_opens_wheel);
         let saved = serde_json::json!({
-            "wheel_tools": ["shapes", "brush", "pen", "shapes", "text"],
+            "wheel_tools": [
+                "shapes",
+                "brush",
+                "ballpoint",
+                "fountain",
+                "pen",
+                "shapes",
+                "highlighter",
+                "text",
+                "pencil",
+                "marker",
+                "highlighter",
+            ],
             "barrel_opens_wheel": false,
         });
         let mut settings: Settings = serde_json::from_value(saved).unwrap();
         settings.normalize();
-        assert_eq!(settings.wheel_tools, ["shapes", "pen", "text"]);
+        assert_eq!(
+            settings.wheel_tools,
+            [
+                "shapes",
+                "ballpoint",
+                "fountain",
+                "pen",
+                "highlighter",
+                "text",
+                "pencil",
+                "marker",
+            ]
+        );
         let reopened: Settings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(reopened.wheel_tools, settings.wheel_tools);

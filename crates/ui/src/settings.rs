@@ -241,8 +241,8 @@ impl NotesView {
             .child(self.settings_group(Some("Tablet pad buttons"), pad))
             .child(self.settings_group(Some("Tool wheel"), wheel))
     }
-    /// The wheel's tools, picked in clockwise order, and whether the pen's
-    /// barrel button opens it.
+    /// The wheel's tools and pen types, picked in clockwise order, and whether
+    /// the pen's barrel button opens it.
     fn tool_wheel_rows(&mut self, cx: &mut Context<Self>) -> Vec<Div> {
         let theme = Theme::new(&self.controller.settings);
         let settings = &self.controller.settings;
@@ -250,71 +250,87 @@ impl NotesView {
         let changed = settings.wheel_tools != default.wheel_tools
             || settings.barrel_opens_wheel != default.barrel_opens_wheel;
         let chosen = self.wheel_tools();
-        let mut picker = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(theme.corner_md()))
-            .border_1()
-            .border_color(theme.glass_edge())
-            .bg(theme.raised());
-        for tool in tool_wheel::WheelTool::ALL {
-            let position = chosen.iter().position(|&slot| slot == tool);
-            let order = position.map(|index| {
-                div()
-                    .size(rems(1.125))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(rgb(theme.accent))
-                    .text_color(rgb(theme.primary_foreground))
-                    .text_xs()
-                    .line_height(rems(0.75))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child((index + 1).to_string())
-            });
-            let status = match position {
-                Some(index) => format!("On, position {}", index + 1),
-                None => "Off".into(),
-            };
-            picker = picker.child(
-                self.control(
-                    format!("tool-wheel-{}", tool.slug()),
-                    format!("{} on the tool wheel: {status}", tool.label()),
+        let current_ink = self.controller.style.tool;
+        let selection_tool = self.selection_tool;
+        let mut pill_group = |items: &[tool_wheel::WheelTool]| {
+            let mut group = div()
+                .flex()
+                .flex_wrap()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(theme.corner_md()))
+                .border_1()
+                .border_color(theme.glass_edge())
+                .bg(theme.raised());
+            for &tool in items {
+                let position = chosen.iter().position(|&slot| slot == tool);
+                let order = position.map(|index| {
                     div()
+                        .size(rems(1.125))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .children(order)
-                        .child(tool.label())
-                        .into_any_element(),
-                    position.is_some(),
-                    cx,
-                    move |this, _, _| {
-                        let mut tools = this.wheel_tools();
-                        if let Some(index) = tools.iter().position(|&slot| slot == tool) {
-                            if tools.len() <= folio_app::MIN_WHEEL_TOOLS {
-                                return;
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(theme.accent))
+                        .text_color(rgb(theme.primary_foreground))
+                        .text_xs()
+                        .line_height(rems(0.75))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child((index + 1).to_string())
+                });
+                let status = match position {
+                    Some(index) => format!("On, position {}", index + 1),
+                    None => "Off".into(),
+                };
+                let glyph_color = if position.is_some() {
+                    theme.ink
+                } else {
+                    theme.muted
+                };
+                group = group.child(
+                    self.control(
+                        format!("tool-wheel-{}", tool.slug()),
+                        format!("{} on the tool wheel: {status}", tool.label()),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .children(order)
+                            .child(
+                                icon(tool.icon(current_ink, selection_tool), glyph_color)
+                                    .size(rems(0.95)),
+                            )
+                            .child(tool.label())
+                            .into_any_element(),
+                        position.is_some(),
+                        cx,
+                        move |this, _, _| {
+                            let mut tools = this.wheel_tools();
+                            if let Some(index) = tools.iter().position(|&slot| slot == tool) {
+                                if tools.len() <= folio_app::MIN_WHEEL_TOOLS {
+                                    return;
+                                }
+                                tools.remove(index);
+                            } else {
+                                tools.push(tool);
                             }
-                            tools.remove(index);
-                        } else {
-                            tools.push(tool);
-                        }
-                        this.controller.settings.wheel_tools =
-                            tools.iter().map(|slot| slot.slug().to_owned()).collect();
-                        this.controller.store_settings();
-                    },
-                )
-                .px_3()
-                .py_1()
-                .min_h(rems(1.875))
-                .when(position.is_none(), |pill| pill.text_color(rgb(theme.muted)))
-                .bg(theme.tint(if position.is_some() { 1. } else { 0. })),
-            );
-        }
+                            this.controller.settings.wheel_tools =
+                                tools.iter().map(|slot| slot.slug().to_owned()).collect();
+                            this.controller.store_settings();
+                        },
+                    )
+                    .px_2p5()
+                    .py_1()
+                    .min_h(rems(1.875))
+                    .when(position.is_none(), |pill| pill.text_color(rgb(theme.muted)))
+                    .bg(theme.tint(if position.is_some() { 1. } else { 0. })),
+                );
+            }
+            group
+        };
+        let general_picker = pill_group(&tool_wheel::WheelTool::TOOLS);
+        let pen_picker = pill_group(&tool_wheel::WheelTool::PEN_TYPES);
         let tools = div()
             .flex()
             .flex_col()
@@ -333,7 +349,30 @@ impl NotesView {
                     .text_xs()
                 })),
             )
-            .child(div().px_4().pb_3().child(picker));
+            .child(
+                div()
+                    .px_4()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(general_picker)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.secondary()))
+                                    .child("Pen types"),
+                            )
+                            .child(pen_picker),
+                    ),
+            );
         let barrel = self
             .settings_row(
                 "Open with the pen button",
@@ -860,8 +899,8 @@ impl NotesView {
                             .items_center()
                             .justify_between()
                             .px_6()
-                            .py_4()
-                            .when(compact, |header| header.px_4().py_2())
+                            .py_1p5()
+                            .when(compact, |header| header.px_4().py_1())
                             .flex_shrink_0()
                             .border_b_1()
                             .border_color(theme.border)
@@ -874,7 +913,7 @@ impl NotesView {
                                     .gap_3()
                                     .child(
                                         div()
-                                            .text_lg()
+                                            .text_base()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Settings"),
                                     )
@@ -889,7 +928,9 @@ impl NotesView {
                                 self.control(
                                     "close-settings",
                                     "Close settings",
-                                    icon(Icon::Close, theme.muted).into_any_element(),
+                                    icon(Icon::Close, theme.muted)
+                                        .size(rems(1.125))
+                                        .into_any_element(),
                                     false,
                                     cx,
                                     |this, w, _| {
@@ -897,9 +938,9 @@ impl NotesView {
                                         this.focus.focus(w);
                                     },
                                 )
-                                .size(rems(2.375))
-                                .p_0()
-                                .bg(transparent_black()),
+                                .size(rems(1.75))
+                                .min_h_0()
+                                .p_0(),
                             ),
                     )
                     .child(

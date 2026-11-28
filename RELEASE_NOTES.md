@@ -1,3 +1,16 @@
+# Folio 0.2.8
+
+Both Linux and Windows move to 0.2.8 together, including the 0.2.7 Linux application-id fix.
+
+- **Tool wheel pen types**: add specific pen types (**Ballpoint**, **Fountain**, **Pencil**, **Marker**, **Highlighter**) directly to the tool wheel in Settings → Writing, in any clockwise order alongside general tools, with a distinct fountain nib icon and adaptive wheel sizing for larger sets.
+- **Library sidebar highlight**: the active highlight now glides cleanly between top-level sections and folders inside one shared scroll viewport instead of being clipped at the Folders boundary, and folder rows use a full-width rounded focus ring.
+- **Settings top bar**: reduced header padding and button size so the bar cleanly fits the title.
+- **Linux desktop icon** (from 0.2.7): Folio reports `io.github.folio.Notes` as its Wayland `app_id` and X11 `WM_CLASS`.
+
+Windows x64 setup EXE and portable ZIP, Linux x86_64 Flatpak (signed remote and bundle), Linux desktop archive, signed `folio-update.json`, checksums and complete corresponding source.
+
+Database schema remains 6 and document format remains 4. See [UPDATES.md](UPDATES.md) for installation and recovery.
+
 # Folio 0.2.7
 
 Linux hotfix. Folio's window reports its application id (`io.github.folio.Notes`) to the desktop again, so Wayland and X11 desktops show Folio's icon in the dock, task switcher and window list instead of a generic one, and window rules match it. 0.2.6 lost this when the interface moved to Rune.
