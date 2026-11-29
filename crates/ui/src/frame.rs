@@ -615,58 +615,9 @@ impl NotesView {
                 .on_magnify(
                     |s: &mut AppState, m: rune::MagnifyEvent, tx: &mut rune::Tx| {
                         dispatch(s, tx, |view, _, cx| {
-                            match m.phase {
-                                rune::GesturePhase::Began => view.pinching = true,
-                                rune::GesturePhase::Ended => view.pinching = false,
-                                rune::GesturePhase::Moved => {}
-                            }
-                            if !view.canvas_gesture_allowed() {
-                                return;
-                            }
-                            // Off macOS Ctrl + wheel arrives as a magnify of `-dy / 200`,
-                            // which a fast wheel takes below -1; an exponent keeps the zoom
-                            // positive, as GPUI's Ctrl + wheel zoom did.
-                            let delta = m.delta.clamp(-2., 2.);
-                            let anchor = DocPoint::new(m.x, m.y);
-                            // That Ctrl + wheel has no phases, unlike a touchpad pinch.
-                            // It zooms opposite to Rune's mapping and eases into place
-                            // as a plain wheel scroll does.
-                            let wheel = !view.pinching && m.phase == rune::GesturePhase::Moved;
-                            let delta = if wheel { -delta } else { delta };
-                            if wheel && !view.controller.settings.reduce_motion {
-                                view.ease_zoom(delta, anchor);
+                            if view.apply_magnify(m) {
                                 cx.notify();
-                                return;
                             }
-                            view.canvas_ease = CanvasEase::default();
-                            let factor = delta.exp();
-                            view.controller
-                                .session_mut()
-                                .viewport
-                                .zoom_at(factor, anchor);
-                            view.synchronize_page_view_zoom();
-                            cx.notify();
-                        });
-                        true
-                    },
-                )
-                .on_rotate(
-                    |s: &mut AppState, r: rune::RotateEvent, tx: &mut rune::Tx| {
-                        dispatch(s, tx, |view, _, cx| {
-                            if !view.canvas_gesture_allowed() || !r.degrees.is_finite() {
-                                return;
-                            }
-                            view.canvas_ease = CanvasEase::default();
-                            // Turn about the fingers: the document point under them stays.
-                            let anchor = DocPoint::new(r.x, r.y);
-                            let viewport = &mut view.controller.session_mut().viewport;
-                            let original = viewport.to_document(anchor);
-                            viewport.rotation -= r.degrees.to_radians();
-                            let after = viewport.to_screen(original);
-                            viewport.pan.x += anchor.x - after.x;
-                            viewport.pan.y += anchor.y - after.y;
-                            view.synchronize_page_view_zoom();
-                            cx.notify();
                         });
                         true
                     },
@@ -1006,9 +957,13 @@ impl NotesView {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| {
-                // Same dialog as the New document button; Enter accepts the
-                // defaults.
-                this.modal(Modal::NewDocument, window, cx);
+                if matches!(this.modal, Some((Modal::OpenDocument, _))) {
+                    this.new_notebook(window, cx);
+                } else {
+                    // Same dialog as the New document button; Enter accepts the
+                    // defaults.
+                    this.modal(Modal::NewDocument, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NewPage, _, cx| {
                 this.add_page();

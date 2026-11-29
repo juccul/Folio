@@ -350,6 +350,9 @@ pub struct NotesView {
     canvas_glide: Option<CanvasGlide>,
     /// A touchpad pinch is under way (its `Began` arrived, its `Ended` not yet).
     pinching: bool,
+    /// When the last unphased wheel/touchpad zoom event arrived, so continuous
+    /// trackpad pinch streams (e.g. Windows Precision Touchpad) track 1:1.
+    last_wheel_magnify: Option<Instant>,
     /// The footer's save status as last drawn, so its change animates.
     last_status: String,
     /// Startup marks still to report: the first document loaded, its ink drawn.
@@ -610,6 +613,7 @@ impl NotesView {
             canvas_ease: CanvasEase::default(),
             canvas_glide: None,
             pinching: false,
+            last_wheel_magnify: None,
             last_status: String::new(),
             startup_pending: 2,
             canvas_relaid: false,
@@ -814,6 +818,7 @@ impl NotesView {
             KeyBinding::new("ctrl-y", Redo, Some("Folio && !FolioField")),
             KeyBinding::new("ctrl-s", Save, Some("Folio && !FolioField")),
             KeyBinding::new("ctrl-n", NewNote, Some("Folio && !FolioField")),
+            KeyBinding::new("ctrl-n", NewNote, Some("FolioOpenDocument")),
             KeyBinding::new("ctrl-shift-n", NewPage, Some("Folio && !FolioField")),
             KeyBinding::new("ctrl-f", Search, Some("Folio && !FolioField")),
             KeyBinding::new("f3", FindNext, Some("Folio && !FolioField")),
@@ -1713,9 +1718,14 @@ impl NotesView {
     /// about `anchor`, anchoring on the document point currently under `anchor`
     /// and never aiming past the zoom limits.
     pub(crate) fn ease_zoom(&mut self, delta: f32, anchor: DocPoint) {
+        if !delta.is_finite() || !anchor.x.is_finite() || !anchor.y.is_finite() || delta == 0. {
+            return;
+        }
         let current = self.controller.session().viewport;
         let ease = &mut self.canvas_ease;
-        let active = ease.target.is_some() && ease.left.is_none_or(|left| left == current);
+        let active = ease.target.is_some()
+            && ease.zoom_anchor.is_some()
+            && ease.left.is_none_or(|left| left == current);
         let base_zoom = if active {
             ease.target.unwrap().zoom
         } else {
@@ -1732,7 +1742,77 @@ impl NotesView {
         ease.target = Some(target);
         ease.left = Some(current);
         ease.zoom_anchor = Some(anchor);
-        ease.last.get_or_insert_with(Instant::now);
+        if !active || ease.last.is_none() {
+            ease.last = Some(Instant::now());
+        }
+    }
+    /// Apply a unified trackpad pinch or Ctrl+wheel magnify gesture anchored
+    /// directly under the pointer in canvas-local coordinates.
+    pub(crate) fn apply_magnify(&mut self, m: rune::MagnifyEvent) -> bool {
+        match m.phase {
+            rune::GesturePhase::Began => {
+                self.pinching = true;
+                self.canvas_ease = CanvasEase::default();
+                return false;
+            }
+            rune::GesturePhase::Ended => {
+                self.pinching = false;
+                return false;
+            }
+            rune::GesturePhase::Moved => {}
+        }
+        if !self.canvas_gesture_allowed() || !m.delta.is_finite() || m.delta == 0. {
+            return false;
+        }
+        let Some(bounds) = self.canvas_bounds else {
+            return false;
+        };
+        // Compute the anchor from `mouse_position - canvas_bounds.origin` (as GPUI did) rather
+        // than `m.x, m.y`: when `canvas-layer` changes its quad count during zoom, `canvas-input`'s
+        // tree index shifts and Rune's `to_local(i)` can subtract an unrelated node's drawn origin.
+        let anchor = DocPoint::new(
+            f32::from(self.mouse_position.x) - f32::from(bounds.origin.x),
+            f32::from(self.mouse_position.y) - f32::from(bounds.origin.y),
+        );
+        if !anchor.x.is_finite() || !anchor.y.is_finite() {
+            return false;
+        }
+        // Native phased trackpad pinch (Wayland) delivers exact `ln(scale / last)`.
+        // Windows `WM_MOUSEWHEEL` + `MK_CONTROL` delivers `PinchGesture` pre-scaled to
+        // `0.14` per `WHEEL_DELTA` for fractional Precision Touchpad pinches and `0.24`
+        // per discrete mouse wheel notch (matching GPUI's `30 * 0.008 = 0.24`).
+        // Non-Windows `Ctrl + wheel` arrives via Rune's `pinch_wheel` as `-dy / 200`, where
+        // one Linux notch has `dy = 120` (`-0.60`); rescale by `-0.40` to the exact same `0.24`.
+        let unphased = !self.pinching && m.phase == rune::GesturePhase::Moved;
+        let delta = if self.pinching {
+            m.delta.clamp(-0.6, 0.6)
+        } else if cfg!(target_os = "windows") {
+            m.delta.clamp(-0.6, 0.6)
+        } else {
+            (-m.delta * (0.24 / 0.60)).clamp(-0.6, 0.6)
+        };
+        if delta == 0. {
+            return false;
+        }
+        // Phased trackpad pinches (Wayland) and fractional sub-notch pinches (Windows Precision
+        // Touchpad / X11 pixel wheel) follow fingers 1:1 directly. Discrete mouse wheel notches
+        // always ease smoothly into place (as GPUI did), never snapping mid-spin.
+        let sub_notch = unphased && delta.abs() < 0.16;
+        let continuous = self.pinching || sub_notch;
+        if sub_notch {
+            self.last_wheel_magnify = Some(Instant::now());
+        }
+        if !continuous && !self.controller.settings.reduce_motion {
+            self.ease_zoom(delta, anchor);
+            return true;
+        }
+        self.canvas_ease = CanvasEase::default();
+        self.controller
+            .session_mut()
+            .viewport
+            .zoom_at(delta.exp(), anchor);
+        self.synchronize_page_view_zoom();
+        true
     }
     fn zoom(&mut self, factor: f32) {
         let anchor = self
@@ -2218,9 +2298,11 @@ impl NotesView {
                 f32::from(event.position.x) - f32::from(bounds.origin.x),
                 f32::from(event.position.y) - f32::from(bounds.origin.y),
             );
-            // Reversed from the wheel's scroll direction, as requested.
-            let zoom = -f32::from(delta.y) * 0.008;
-            if ease {
+            let zoom = (f32::from(delta.y) * (0.24 / 120.)).clamp(-0.6, 0.6);
+            if zoom == 0. {
+                return;
+            }
+            if ease && zoom.abs() >= 0.16 {
                 self.ease_zoom(zoom, anchor);
             } else {
                 self.canvas_ease = CanvasEase::default();
@@ -2231,7 +2313,20 @@ impl NotesView {
                 self.synchronize_page_view_zoom();
             }
         } else if ease {
-            let previous = self.canvas_ease.target.map(|t| t.pan).unwrap_or_else(|| self.controller.session().viewport.pan);
+            // Never mix a pan target into an active zoom ease: clearing `zoom_anchor`
+            // while `target.zoom != current.zoom` would invent a displaced fixed point.
+            if self.canvas_ease.zoom_anchor.is_some()
+                || self.canvas_ease.target.is_some_and(|t| {
+                    (t.zoom - self.controller.session().viewport.zoom).abs() > 1e-5
+                })
+            {
+                self.canvas_ease = CanvasEase::default();
+            }
+            let previous = self
+                .canvas_ease
+                .target
+                .map(|t| t.pan)
+                .unwrap_or_else(|| self.controller.session().viewport.pan);
             let mut target = *self.ease_target();
             target.pan.x += f32::from(delta.x);
             target.pan.y += f32::from(delta.y);
@@ -2243,6 +2338,7 @@ impl NotesView {
             );
             self.canvas_ease.target = Some(target);
         } else {
+            self.canvas_ease = CanvasEase::default();
             let v = &mut self.controller.session_mut().viewport;
             v.pan.x += f32::from(delta.x);
             v.pan.y += f32::from(delta.y);
@@ -2273,13 +2369,22 @@ impl NotesView {
         let fraction = 1. - (-now.saturating_duration_since(last).as_secs_f32() / 0.045).exp();
         let ratio = target.zoom / current.zoom.max(1e-6);
         let offset = DocPoint::new(target.pan.x - current.pan.x, target.pan.y - current.pan.y);
-        let done = target.rotation != current.rotation
-            || (ratio.ln().abs() < 0.0005 && offset.x.hypot(offset.y) < 0.5);
+        let done = if zoom_anchor.is_some() {
+            target.rotation != current.rotation || ratio.ln().abs() < 0.0005
+        } else {
+            target.rotation != current.rotation
+                || (ratio.ln().abs() < 0.0005 && offset.x.hypot(offset.y) < 0.5)
+        };
         let mut next = current;
-        if done {
+        if let Some(anchor) = zoom_anchor {
+            if target.rotation != current.rotation {
+                next = target;
+            } else {
+                let step = if done { ratio } else { ratio.powf(fraction) };
+                next.zoom_at(step, anchor);
+            }
+        } else if done {
             next = target;
-        } else if let Some(anchor) = zoom_anchor {
-            next.zoom_at(ratio.powf(fraction), anchor);
         } else if (ratio - 1.).abs() > 1e-3 && (target.zoom - current.zoom).abs() > 1e-3 {
             // Views with one rotation differ by a zoom about a fixed point:
             // current.pan + current.zoom·d = target.pan + target.zoom·d.
@@ -3233,6 +3338,8 @@ impl NotesView {
         let preview_width = 210.;
         let preview = div()
             .w(px(preview_width))
+            .min_w_0()
+            .overflow_hidden()
             .flex_shrink_0()
             .border_l_1()
             .border_color(theme.border)
@@ -3401,6 +3508,8 @@ impl NotesView {
         };
         div()
             .id(format!("picker-preview-{id}"))
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -3410,6 +3519,9 @@ impl NotesView {
             .child(div().flex().justify_center().child(page))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(rems(1.25))
                     .child(note.title.clone()),
@@ -3486,5 +3598,124 @@ impl Div {
         } else {
             self.id(format!("{}-anchor", anchor.0.key))
         }
+    }
+}
+
+#[cfg(test)]
+mod zoom_and_picker_tests {
+    use super::*;
+
+    fn test_view() -> (NotesView, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("folio-ui-test-{}", Id::new_v4()));
+        let controller = Controller::open(root.clone()).expect("open temp controller");
+        let mut view = NotesView::new(controller);
+        view.tour = None;
+        view.show_editor();
+        view.canvas_bounds = Some(Bounds::new(point(px(184.), px(88.)), size(px(1000.), px(700.))));
+        view.controller.session_mut().viewport = folio_canvas::Viewport {
+            zoom: 1.0,
+            pan: DocPoint::new(120., 48.),
+            rotation: 0.0,
+        };
+        (view, root)
+    }
+
+    #[::core::prelude::v1::test]
+    fn open_document_modal_binds_ctrl_n_even_when_search_field_is_focused() {
+        let (mut view, root) = test_view();
+        let bindings = NotesView::bindings();
+        let matches_ctrl_n = |contexts: &[String]| {
+            let refs: Vec<&str> = contexts.iter().map(String::as_str).collect();
+            bindings
+                .iter()
+                .rev()
+                .find(|b| b.keys == "ctrl-n" && b.matches_context(&refs))
+                .map(|b| b.action)
+        };
+
+        let field = Entity::new(field::Field::new(String::new(), false));
+        view.modal = Some((Modal::OpenDocument, field.clone()));
+        let ctx = view.key_contexts(Some("field-1"));
+        assert_eq!(
+            matches_ctrl_n(&ctx),
+            Some(NewNote::name()),
+            "Ctrl+N must trigger NewNote on the Open a document picker with search focused"
+        );
+
+        // Unrelated modal dialogs must NOT bind Ctrl+N.
+        view.modal = Some((Modal::Rename, field));
+        let rename_ctx = view.key_contexts(Some("field-1"));
+        assert_eq!(matches_ctrl_n(&rename_ctx), None);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[::core::prelude::v1::test]
+    fn zoom_stays_anchored_across_pinch_wheel_reversals_and_interleaved_scroll() {
+        let (mut view, root) = test_view();
+        let anchor = DocPoint::new(420., 290.);
+        view.mouse_position = point(px(184. + anchor.x), px(88. + anchor.y));
+        let doc_before = view.controller.session().viewport.to_document(anchor);
+
+        // 1. Native phased trackpad pinch stays 1:1 anchored (even if Rune passes a stale
+        //    element-local `m.x, m.y` after `canvas-layer` quad counts change) and never rotates.
+        view.apply_magnify(rune::MagnifyEvent::new(0.0).at(-796., 215.).phase(rune::GesturePhase::Began));
+        for &d in &[0.12_f32, 0.15, -0.10, 0.20, -0.37] {
+            assert!(view.apply_magnify(rune::MagnifyEvent::new(d).at(-796., 215.).phase(rune::GesturePhase::Moved)));
+            let v = view.controller.session().viewport;
+            assert_eq!(v.rotation, 0.0, "trackpad zoom must never rotate canvas");
+            let screen = v.to_screen(doc_before);
+            assert!(
+                screen.distance(anchor) < 0.05,
+                "phased pinch drifted from anchor: {screen:?} vs {anchor:?}"
+            );
+        }
+        view.apply_magnify(rune::MagnifyEvent::new(0.0).at(-796., 215.).phase(rune::GesturePhase::Ended));
+        assert!((view.controller.session().viewport.zoom - 1.0).abs() < 1e-4);
+
+        // 2. Scrollwheel zoom uses GPUI's exact 0.24 (~1.27x) eased step, reverses cleanly
+        //    without overshoot, and stays anchored even with corrupted `m.x, m.y`.
+        let wheel_in = if cfg!(target_os = "windows") { 0.24 } else { -0.60 };
+        assert!(view.apply_magnify(rune::MagnifyEvent::new(wheel_in).at(-796., 215.).phase(rune::GesturePhase::Moved)));
+        let target_zoom = view.canvas_ease.target.expect("wheel notch starts ease").zoom;
+        assert!(
+            (target_zoom - 0.24_f32.exp()).abs() < 0.01,
+            "one wheel notch should target GPUI's ~1.27x, got {target_zoom}"
+        );
+        // Simulate partial ease progress, then reverse one notch -> must return to exact 1.0x.
+        let mut window = Window::render(&view);
+        view.canvas_ease.last = Some(Instant::now() - Duration::from_millis(20));
+        view.advance_canvas_ease(&mut window);
+        let mid_v = view.controller.session().viewport;
+        assert!(mid_v.to_screen(doc_before).distance(anchor) < 0.05);
+        view.ease_zoom(-0.24, anchor);
+        assert!(
+            (view.canvas_ease.target.unwrap().zoom - 1.0).abs() < 1e-4,
+            "1 notch in + 1 notch out must return to exact 1.0x"
+        );
+
+        // 3. Interleaving a plain wheel scroll during an active zoom ease must cancel the
+        //    zoom ease cleanly instead of inventing a displaced fixed point and jumping.
+        view.ease_zoom(0.30, anchor);
+        let before_scroll = view.controller.session().viewport;
+        let scroll_ev = ScrollWheelEvent {
+            position: point(px(184. + anchor.x), px(88. + anchor.y)),
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            modifiers: Modifiers::default(),
+            local: point(px(anchor.x), px(anchor.y)),
+        };
+        let mut cx = Context::fresh();
+        view.scroll(&scroll_ev, &mut cx);
+        let ease_target = view.canvas_ease.target.expect("scroll ease target");
+        assert!(
+            (ease_target.zoom - before_scroll.zoom).abs() < 1e-5,
+            "interleaved scroll must not carry stale zoom target into pan ease"
+        );
+        assert!(
+            (ease_target.pan.x - before_scroll.pan.x).abs() < 1.0,
+            "vertical scroll after zoom must not jump horizontally"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

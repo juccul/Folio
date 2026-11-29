@@ -1739,19 +1739,48 @@ unsafe fn public_window_callback_inner(
         WM_MOUSEWHEEL => {
             use crate::event::MouseScrollDelta::LineDelta;
 
-            let value = (wparam >> 16) as i16;
-            let value = value as f32 / WHEEL_DELTA as f32;
+            // Win32 MK_CONTROL: set for both physical Ctrl+wheel and Precision Touchpad
+            // pinch-to-zoom, even when GetKeyState(VK_CONTROL) lags behind synthetic messages.
+            const MK_CONTROL: usize = 0x0008;
+            // Precision Touchpad pinches send fractional sub-notch deltas (`raw_delta % 120 != 0`):
+            // scale to ~0.14 log-zoom per WHEEL_DELTA (~2x over a natural pinch spread, matching
+            // Linux Wayland). Discrete mouse wheel notches (`raw_delta % 120 == 0`) use Folio's
+            // exact GPUI scrollwheel step (0.24 log-zoom = 1.27x per notch), independent of
+            // SPI_GETWHEELSCROLLLINES.
+            const WINDOWS_TOUCHPAD_ZOOM_SCALE: f64 = 0.14;
+            const WINDOWS_WHEEL_ZOOM_SCALE: f64 = 0.24;
+
+            let raw_delta = (wparam >> 16) as i16;
+            let value = raw_delta as f32 / WHEEL_DELTA as f32;
 
             update_modifiers(window, userdata);
 
-            userdata.send_event(Event::WindowEvent {
-                window_id: RootWindowId(WindowId(window)),
-                event: WindowEvent::MouseWheel {
-                    device_id: DEVICE_ID,
-                    delta: LineDelta(0.0, value),
-                    phase: TouchPhase::Moved,
-                },
-            });
+            if (wparam & MK_CONTROL) != 0 {
+                if raw_delta != 0 {
+                    let scale = if raw_delta % (WHEEL_DELTA as i16) != 0 {
+                        WINDOWS_TOUCHPAD_ZOOM_SCALE
+                    } else {
+                        WINDOWS_WHEEL_ZOOM_SCALE
+                    };
+                    userdata.send_event(Event::WindowEvent {
+                        window_id: RootWindowId(WindowId(window)),
+                        event: WindowEvent::PinchGesture {
+                            device_id: DEVICE_ID,
+                            delta: (value as f64) * scale,
+                            phase: TouchPhase::Moved,
+                        },
+                    });
+                }
+            } else {
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: WindowEvent::MouseWheel {
+                        device_id: DEVICE_ID,
+                        delta: LineDelta(0.0, value),
+                        phase: TouchPhase::Moved,
+                    },
+                });
+            }
 
             result = ProcResult::Value(0);
         },

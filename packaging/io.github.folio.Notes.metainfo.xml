@@ -12,6 +12,9 @@
   <launchable type="desktop-id">io.github.folio.Notes.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="0.2.9" date="2026-11-29">
+      <description><p>Unify trackpad zoom across Linux and Windows without canvas rotation, fix scrollwheel and pinch zoom anchoring to match GPUI, improve Auto Math reliability for closely spaced equations and handwritten digits, strengthen cursive handwriting recognition, and fix long-title overflow and Ctrl+N in the Open a document picker.</p></description>
+    </release>
     <release version="0.2.8" date="2026-11-28">
       <description><p>Add individual pen types (Ballpoint, Fountain, Pencil, Marker and Highlighter) to the tool wheel in Settings → Writing with a distinct fountain nib icon, fix the home sidebar selection highlight gliding smoothly between sections and folders without clipping, and slim the Settings top bar to fit its title. Includes the 0.2.7 Linux desktop icon fix and brings Linux and Windows back to the same version.</p></description>
     </release>

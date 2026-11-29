@@ -293,7 +293,11 @@ impl NotesView {
         } else if self.canvas_menu.is_some() {
             vec!["FolioCanvasMenu".into()]
         } else if self.blocking_overlay() || self.controller.loading_note() {
-            vec!["FolioDialog".into()]
+            let mut dialog = vec!["FolioDialog".into()];
+            if matches!(self.modal, Some((Modal::OpenDocument, _))) {
+                dialog.push("FolioOpenDocument".into());
+            }
+            dialog
         } else if self.library_open {
             vec!["FolioLibrary".into()]
         } else if self.cropping() {

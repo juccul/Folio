@@ -122,8 +122,93 @@ pub fn evaluate_trailing_equals_with_equations(
     }
 
     // Fall back to simple single-variable algebraic simplification (`2x + 3x = 5x`, `2(x+3) = 2x+6`).
-    let simplified = simplify_simple_algebra(lhs, &env)?;
-    Some((lhs.to_string(), simplified))
+    if let Some(simplified) = simplify_simple_algebra(lhs, &env) {
+        return Some((lhs.to_string(), simplified));
+    }
+
+    // Handwriting disambiguation fallback for expressions without digit anchors (e.g. `1+1=`):
+    // single-stroke `1` is frequently recognized as `l`, `I`, `\ell`, `|`, `\vert`, or `\mid`.
+    // Only apply when those symbols are NOT defined variables on the page and the rewritten
+    // expression evaluates cleanly to a non-trivial finite real number.
+    if let Some(rewritten) = normalize_arithmetic_ones(lhs, &env)
+        && let Some((value, non_trivial)) = eval_expr_with_context(&rewritten, &env, &dists)
+        && non_trivial
+        && value.is_finite()
+    {
+        return Some((rewritten, format_numeric_answer(value)?));
+    }
+
+    None
+}
+
+/// Replace single-stroke `1`-confusable symbols (`l`, `I`, `\ell`, `|`, `\vert`, `\mid`)
+/// in an otherwise arithmetic expression when none of them are defined page variables.
+fn normalize_arithmetic_ones(lhs: &str, env: &BTreeMap<String, f64>) -> Option<String> {
+    let toks = tokenize(lhs)?;
+    let has_op = toks.iter().any(|t| {
+        matches!(
+            t,
+            Tok::Plus | Tok::Minus | Tok::Mul | Tok::Div | Tok::Caret
+        ) || matches!(
+            t,
+            Tok::Cmd(c) if matches!(c.as_str(), "frac" | "dfrac" | "tfrac" | "sqrt")
+        )
+    });
+    if !has_op {
+        return None;
+    }
+    let is_defined = |name: &str| {
+        env.contains_key(name) || lookup_env_case_fallback(env, name).is_some()
+    };
+    let mut changed = false;
+    let mut out = String::with_capacity(lhs.len() + 8);
+    for tok in &toks {
+        match tok {
+            Tok::Ident(name) if matches!(name.as_str(), "l" | "I") && !is_defined(name) => {
+                out.push('1');
+                changed = true;
+            }
+            Tok::Cmd(c) if matches!(c.as_str(), "ell" | "vert" | "mid" | "lvert" | "rvert") => {
+                out.push('1');
+                changed = true;
+            }
+            Tok::Pipe => {
+                out.push('1');
+                changed = true;
+            }
+            Tok::Num(v) => {
+                if v.fract() == 0.0 && v.abs() < 1e15 {
+                    out.push_str(&format!("{}", *v as i64));
+                } else {
+                    out.push_str(&format!("{v}"));
+                }
+            }
+            Tok::Plus => out.push_str(" + "),
+            Tok::Minus => out.push_str(" - "),
+            Tok::Mul => out.push_str(" \\times "),
+            Tok::Div => out.push_str(" / "),
+            Tok::Caret => out.push('^'),
+            Tok::Bang => out.push('!'),
+            Tok::Percent => out.push('%'),
+            Tok::LParen => out.push('('),
+            Tok::RParen => out.push(')'),
+            Tok::LBrace => out.push('{'),
+            Tok::RBrace => out.push('}'),
+            Tok::LBracket => out.push('['),
+            Tok::RBracket => out.push(']'),
+            Tok::Underscore => out.push('_'),
+            Tok::Comma => out.push_str(", "),
+            Tok::Cmd(c) => {
+                out.push('\\');
+                out.push_str(c);
+                out.push(' ');
+            }
+            Tok::Ident(name) => out.push_str(name),
+            Tok::Inf => out.push_str("\\infty"),
+            Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge | Tok::Eq | Tok::Tilde => return None,
+        }
+    }
+    changed.then(|| out.trim().to_string())
 }
 
 /// Fast check for whether a recognized trailing-equals expression contains an identifier or
@@ -2445,6 +2530,13 @@ mod tests {
         assert_eq!(solve("\\Pi=").as_deref(), Some("3.1416"));
         assert_eq!(solve("8 - 0 =").as_deref(), Some("8"));
         assert_eq!(solve("8 - \\circ =").as_deref(), Some("8"));
+        // Single-stroke `1` OCR confusions in arithmetic without digit anchors (`1+1=`).
+        assert_eq!(solve("l + l =").as_deref(), Some("2"));
+        assert_eq!(solve("I + 1 =").as_deref(), Some("2"));
+        assert_eq!(solve("\\ell + \\ell =").as_deref(), Some("2"));
+        assert_eq!(solve("| + 1 =").as_deref(), Some("2"));
+        assert_eq!(solve("| + | =").as_deref(), Some("2"));
+        assert_eq!(solve("1 + \\vert =").as_deref(), Some("2"));
     }
 
     #[test]
@@ -2452,6 +2544,7 @@ mod tests {
         assert_eq!(solve("x + 2 ="), None);
         assert_eq!(solve("x - 2 ="), None);
         assert_eq!(solve("x ="), None);
+        assert_eq!(solve("l ="), None);
         assert_eq!(solve("42="), None);
         assert_eq!(solve("4+4"), None);
         assert_eq!(solve("1/0="), None);
@@ -2518,6 +2611,15 @@ mod tests {
                 .map(|(_, a)| a)
                 .as_deref(),
             Some("8")
+        );
+
+        // Defined variable `l = 5` takes precedence over the `1`-confusable arithmetic fallback.
+        let l_var = vec!["l = 5".to_string()];
+        assert_eq!(
+            evaluate_trailing_equals_with_equations("l + 1 =", &BTreeMap::new(), &l_var)
+                .map(|(_, a)| a)
+                .as_deref(),
+            Some("6")
         );
 
         // Simple algebraic simplification without defined variables.

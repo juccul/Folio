@@ -28,6 +28,10 @@ const MULTI_CHAR_CONFUSIONS: &[(&str, &str)] = &[
     ("w", "vv"),
     ("ri", "n"),
     ("n", "ri"),
+    ("ir", "n"),
+    ("n", "ir"),
+    ("rr", "n"),
+    ("n", "rr"),
     ("ii", "u"),
     ("u", "ii"),
     ("ll", "tt"),
@@ -37,11 +41,30 @@ const MULTI_CHAR_CONFUSIONS: &[(&str, &str)] = &[
     ("m", "in"),
     ("ni", "m"),
     ("m", "ni"),
+    ("ui", "m"),
+    ("m", "ui"),
+    ("iu", "m"),
+    ("m", "iu"),
+    ("lo", "b"),
+    ("b", "lo"),
+    ("le", "b"),
+    ("b", "le"),
+    ("li", "h"),
+    ("h", "li"),
+    ("ci", "a"),
+    ("a", "ci"),
+    ("ce", "a"),
+    ("a", "ce"),
     ("ce", "nce"),
     ("e", "ce"),
     ("st", "sc"),
     ("sc", "st"),
     ("ci", "oo"),
+    ("oo", "w"),
+    ("w", "oo"),
+    ("ev", "w"),
+    ("iv", "w"),
+    ("rv", "w"),
     ("ol", "d"),
     ("d", "ol"),
 ];
@@ -245,7 +268,7 @@ impl BigramLexiconLm {
             }
         }
 
-        if allow_ed2 && bytes.len() >= 4 {
+        if allow_ed2 && bytes.len() >= 3 {
             for &(from, to) in MULTI_CHAR_CONFUSIONS {
                 let mut pos = 0usize;
                 while let Some(rel) = w_low[pos..].find(from) {
@@ -434,6 +457,8 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
         yc: f32,
         y0: f32,
         y1: f32,
+        core_y0: f32,
+        core_y1: f32,
         x0: f32,
         x1: f32,
         idx: usize,
@@ -446,16 +471,33 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
         .map(|(idx, pts)| {
             let (mut x0, mut y0, mut x1, mut y1) =
                 (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            let mut ys = Vec::with_capacity(pts.len());
             for &[x, y] in &pts {
                 x0 = x0.min(x);
                 y0 = y0.min(y);
                 x1 = x1.max(x);
                 y1 = y1.max(y);
+                ys.push(y);
             }
+            ys.sort_by(f32::total_cmp);
+            // Use point-level vertical median and core body span so long cursive ascender /
+            // descender loops (`f`, `g`, `y`, `l`) do not inflate line height or merge rows.
+            let yc = if ys.len() >= 6 {
+                percentile_sorted(&ys, 0.5)
+            } else {
+                0.5 * (y0 + y1)
+            };
+            let (core_y0, core_y1) = if ys.len() >= 10 {
+                (percentile_sorted(&ys, 0.15), percentile_sorted(&ys, 0.85))
+            } else {
+                (y0, y1)
+            };
             StrokeInfo {
-                yc: 0.5 * (y0 + y1),
+                yc,
                 y0,
                 y1,
+                core_y0,
+                core_y1,
                 x0,
                 x1,
                 idx,
@@ -466,11 +508,11 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
 
     let max_h = infos
         .iter()
-        .map(|s| s.y1 - s.y0)
+        .map(|s| s.core_y1 - s.core_y0)
         .fold(0.0_f32, f32::max);
     let mut non_tiny: Vec<f32> = infos
         .iter()
-        .map(|s| s.y1 - s.y0)
+        .map(|s| s.core_y1 - s.core_y0)
         .filter(|&h| h > (max_h * 0.15).max(1e-4))
         .collect();
     non_tiny.sort_by(f32::total_cmp);
@@ -484,9 +526,10 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
     let mut body_strokes: Vec<StrokeInfo> = Vec::new();
     let mut small_strokes: Vec<StrokeInfo> = Vec::new();
     for s in infos {
-        let h = s.y1 - s.y0;
+        let h = s.core_y1 - s.core_y0;
+        let full_h = s.y1 - s.y0;
         let w = s.x1 - s.x0;
-        if h >= med_h * 0.60 || w >= med_h * 1.2 {
+        if h >= med_h * 0.55 || full_h >= med_h * 0.75 || w >= med_h * 1.2 {
             body_strokes.push(s);
         } else {
             small_strokes.push(s);
@@ -501,6 +544,8 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
     struct LineBand {
         y0: f32,
         y1: f32,
+        core_y0: f32,
+        core_y1: f32,
         x0: f32,
         x1: f32,
         yc_sum: f32,
@@ -508,16 +553,16 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
         items: Vec<(usize, Vec<[f32; 2]>)>,
     }
 
-    // Pass 1: cluster body strokes top-to-bottom into line bands.
+    // Pass 1: cluster body strokes top-to-bottom into line bands using core vertical spans.
     let mut lines: Vec<LineBand> = Vec::new();
     for s in body_strokes {
         let mut best_idx = None;
         let mut best_dist = f32::INFINITY;
         for (li, ln) in lines.iter().enumerate() {
-            let overlap = s.y1.min(ln.y1) - s.y0.max(ln.y0);
+            let overlap = s.core_y1.min(ln.core_y1) - s.core_y0.max(ln.core_y0);
             if overlap >= -merge_tol {
                 let dist = (s.yc - ln.yc_sum / ln.count as f32).abs();
-                let max_gap = ((ln.y1 - ln.y0) * 0.65).max(med_h * 0.85);
+                let max_gap = ((ln.core_y1 - ln.core_y0) * 0.65).max(med_h * 0.85);
                 if dist <= max_gap && dist < best_dist {
                     best_dist = dist;
                     best_idx = Some(li);
@@ -528,6 +573,8 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
             let ln = &mut lines[li];
             ln.y0 = ln.y0.min(s.y0);
             ln.y1 = ln.y1.max(s.y1);
+            ln.core_y0 = ln.core_y0.min(s.core_y0);
+            ln.core_y1 = ln.core_y1.max(s.core_y1);
             ln.x0 = ln.x0.min(s.x0);
             ln.x1 = ln.x1.max(s.x1);
             ln.yc_sum += s.yc;
@@ -537,6 +584,8 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
             lines.push(LineBand {
                 y0: s.y0,
                 y1: s.y1,
+                core_y0: s.core_y0,
+                core_y1: s.core_y1,
                 x0: s.x0,
                 x1: s.x1,
                 yc_sum: s.yc,
@@ -584,6 +633,8 @@ pub fn segment_lines(strokes: &[Vec<[f32; 2]>]) -> Vec<Vec<Vec<[f32; 2]>>> {
             lines.push(LineBand {
                 y0: s.y0,
                 y1: s.y1,
+                core_y0: s.core_y0,
+                core_y1: s.core_y1,
                 x0: s.x0,
                 x1: s.x1,
                 yc_sum: s.yc,
@@ -613,6 +664,98 @@ fn percentile_sorted(sorted: &[f32], q: f32) -> f32 {
     let hi = (lo + 1).min(sorted.len() - 1);
     let frac = idx - lo as f32;
     sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Split a very long / dense cursive line at natural horizontal word gaps so resampling stays
+/// near the training step (`0.08`) and small cursive loops are never polygonalized away.
+fn split_dense_line(strokes: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<Vec<[f32; 2]>>>> {
+    let valid: Vec<Vec<[f32; 2]>> = strokes.iter().filter(|s| !s.is_empty()).cloned().collect();
+    if valid.len() < 2 {
+        return None;
+    }
+    let ordered = reorder_delayed_strokes(valid);
+    let mut ys: Vec<f32> = Vec::new();
+    for s in &ordered {
+        for &[_, y] in s {
+            ys.push(y);
+        }
+    }
+    if ys.is_empty() {
+        return None;
+    }
+    let mean_y = ys.iter().sum::<f32>() / ys.len() as f32;
+    let var_y = ys.iter().map(|&y| (y - mean_y) * (y - mean_y)).sum::<f32>() / ys.len() as f32;
+    let std_y = var_y.sqrt();
+    ys.sort_by(f32::total_cmp);
+    let q05 = percentile_sorted(&ys, 0.05);
+    let q95 = percentile_sorted(&ys, 0.95);
+    let scale = (2.2 * std_y).max((q95 - q05) * 0.65).max(1e-3);
+
+    let mut stroke_lens = Vec::with_capacity(ordered.len());
+    let mut stroke_xs = Vec::with_capacity(ordered.len());
+    let mut total_len = 0.0_f32;
+    for s in &ordered {
+        let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut len = 0.0_f32;
+        for &[x, _] in s {
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+        }
+        for pair in s.windows(2) {
+            len += ((pair[1][0] - pair[0][0]) / scale).hypot((pair[1][1] - pair[0][1]) / scale);
+        }
+        total_len += len;
+        stroke_lens.push(len);
+        stroke_xs.push((x0, x1));
+    }
+
+    let budget = (MAX_POINTS as isize - 3 * ordered.len() as isize).max(64) as f32;
+    if total_len / budget <= 0.105 {
+        return None;
+    }
+
+    // Group strokes into non-overlapping horizontal clusters (preserving writing order)
+    // and split at the widest horizontal word gap whenever a chunk would exceed ~75 norm units.
+    let target_chunk_len = (budget * 0.088).min(68.0);
+    let mut chunks: Vec<Vec<Vec<[f32; 2]>>> = Vec::new();
+    let mut start = 0usize;
+    while start < ordered.len() {
+        let mut acc_len = 0.0_f32;
+        let mut prefix_max_x = f32::NEG_INFINITY;
+        let mut suffix_min_x = vec![f32::INFINITY; ordered.len() - start];
+        let mut cur_min = f32::INFINITY;
+        for i in (start..ordered.len()).rev() {
+            cur_min = cur_min.min(stroke_xs[i].0);
+            suffix_min_x[i - start] = cur_min;
+        }
+        let mut best_split: Option<(usize, f32)> = None;
+        let mut reached_end = true;
+        for i in start..ordered.len() {
+            acc_len += stroke_lens[i];
+            prefix_max_x = prefix_max_x.max(stroke_xs[i].1);
+            if i + 1 < ordered.len() {
+                let gap = (suffix_min_x[i + 1 - start] - prefix_max_x) / scale;
+                if gap >= 0.22 && acc_len >= target_chunk_len * 0.35 {
+                    let score = gap - ((acc_len - target_chunk_len * 0.78).abs() / target_chunk_len) * 0.5;
+                    if best_split.is_none_or(|(_, best)| score > best) {
+                        best_split = Some((i + 1, score));
+                    }
+                }
+            }
+            if acc_len >= target_chunk_len && best_split.is_some() {
+                reached_end = false;
+                break;
+            }
+        }
+        if reached_end {
+            chunks.push(ordered[start..].to_vec());
+            break;
+        }
+        let split_at = best_split.unwrap().0;
+        chunks.push(ordered[start..split_at].to_vec());
+        start = split_at;
+    }
+    (chunks.len() > 1).then_some(chunks)
 }
 
 pub fn line_strokes_to_features(strokes: &[Vec<[f32; 2]>]) -> (Vec<f32>, usize, usize) {
@@ -807,6 +950,9 @@ fn ctc_beam_decode(
             for &(cid, c_lp) in &top_idx {
                 let ch_str = vocab[cid].as_str();
                 let ch = ch_str.chars().next();
+                if Some(cid) == space_id && (pref.is_empty() || last_ch == Some(' ')) {
+                    continue;
+                }
                 if ch == last_ch && ch.is_some() {
                     acc(&mut next_beams, pref.clone(), f32::NEG_INFINITY, pnb + c_lp, lms);
                     if pb > f32::NEG_INFINITY {
@@ -1061,15 +1207,34 @@ fn rescore_oov_words(
     if beam_text.is_empty() || t_len == 0 {
         return beam_text.to_string();
     }
-    // Fast path: skip Viterbi + CTC forward completely if every alphabetic word is already attested.
-    let needs_rescore = beam_text.split_whitespace().any(|w| {
+    // Fast path: skip Viterbi + CTC forward completely if every alphabetic word is well-attested
+    // and no adjacent pair forms a much stronger merged word.
+    let raw_words: Vec<&str> = beam_text.split_whitespace().collect();
+    let has_oov_or_rare = raw_words.iter().any(|w| {
         BigramLexiconLm::split_word_affixes(w).is_some_and(|(_, core, _)| {
             let len = core.len();
             let all_upper = core.bytes().all(|b| b.is_ascii_uppercase());
-            len >= 3 && !(all_upper && len <= 5) && lm.lower_count(&core.to_ascii_lowercase()) == 0
+            len >= 3 && !(all_upper && len <= 5) && lm.lower_count(&core.to_ascii_lowercase()) <= 2
         })
     });
-    if !needs_rescore {
+    let has_merge_pair = raw_words.windows(2).any(|pair| {
+        if let (Some((_, a, sfx_a)), Some((pfx_b, b, _))) = (
+            BigramLexiconLm::split_word_affixes(pair[0]),
+            BigramLexiconLm::split_word_affixes(pair[1]),
+        ) {
+            if !sfx_a.is_empty() || !pfx_b.is_empty() || a.len() + b.len() < 4 {
+                return false;
+            }
+            let al = a.to_ascii_lowercase();
+            let bl = b.to_ascii_lowercase();
+            let merged = format!("{al}{bl}");
+            let mc = lm.lower_count(&merged);
+            mc >= 80 && lm.lower_count(&al).min(lm.lower_count(&bl)) <= 10
+        } else {
+            false
+        }
+    });
+    if !has_oov_or_rare && !has_merge_pair {
         return beam_text.to_string();
     }
 
@@ -1121,11 +1286,16 @@ fn rescore_oov_words(
             continue;
         }
         let w_low = core.to_ascii_lowercase();
-        if lm.lower_count(&w_low) > 0 {
+        let orig_count = lm.lower_count(&w_low);
+        if orig_count > 2 {
             continue;
         }
+        let is_rare_in_dict = orig_count > 0;
         let mid_sentence_proper =
             idx > 0 && core.as_bytes()[0].is_ascii_uppercase() && core.bytes().skip(1).any(|b| b.is_ascii_lowercase());
+        if is_rare_in_dict && mid_sentence_proper {
+            continue;
+        }
 
         let prev_low = if idx > 0 {
             BigramLexiconLm::strip_word_core(&out_words[idx - 1])
@@ -1153,16 +1323,26 @@ fn rescore_oov_words(
             + alpha_uni * lm.rescore_unigram(&w_low, oov_pen)
             + alpha_bi * (lm.rescore_bigram(&prev_low, &w_low) + lm.rescore_bigram(&w_low, &next_low));
 
-        let cands = lm.generate_candidates(&w_low, !mid_sentence_proper, 64);
+        let cands = lm.generate_candidates(&w_low, !mid_sentence_proper && !is_rare_in_dict, 64);
         let mut best_w = w.clone();
-        let mut best_score = orig_score + if mid_sentence_proper { 0.90 } else { 0.45 };
+        let mut best_score = orig_score
+            + if is_rare_in_dict {
+                1.45
+            } else if mid_sentence_proper {
+                0.90
+            } else {
+                0.45
+            };
 
         for cand_low in cands {
             let d = ascii_edit_distance(&w_low, cand_low);
             if d == 0 || d > 2 {
                 continue;
             }
-            if mid_sentence_proper && d > 1 {
+            if (mid_sentence_proper || is_rare_in_dict) && d > 1 {
+                continue;
+            }
+            if is_rare_in_dict && lm.lower_count(cand_low) < 80 {
                 continue;
             }
             let cand_core = match_word_case(core, cand_low);
@@ -1186,7 +1366,9 @@ fn rescore_oov_words(
             }
 
             let ctc_s = ctc_forward_score(&lp, v, *t0, *t1, &cand_ids);
-            let max_drop = if mid_sentence_proper {
+            let max_drop = if is_rare_in_dict {
+                4.0
+            } else if mid_sentence_proper {
                 4.2
             } else if d == 1 {
                 6.8
@@ -1206,9 +1388,136 @@ fn rescore_oov_words(
                 best_w = cand_full;
             }
         }
+
+        // Also test splitting merged OOV cursive words (e.g. "inthe" -> "in the") into two
+        // common attested words when acoustics support a space between them.
+        if !is_rare_in_dict && !mid_sentence_proper && w_low.len() >= 4 {
+            for split in 1..w_low.len() {
+                let left = &w_low[..split];
+                let right = &w_low[split..];
+                let left_c = lm.lower_count(left);
+                let right_c = lm.lower_count(right);
+                let min_left = if left.len() == 1 { 2000 } else { 80 };
+                let min_right = if right.len() == 1 { 2000 } else { 80 };
+                if left_c < min_left || right_c < min_right {
+                    continue;
+                }
+                let left_cased = match_word_case(&core[..split], left);
+                let right_cased = right;
+                let cand_full = format!("{pfx}{left_cased} {right_cased}{sfx}");
+                cand_ids.clear();
+                let mut ok = true;
+                for ch in cand_full.chars() {
+                    if let Some(&cid) = char_to_id.get(&ch) {
+                        cand_ids.push(cid);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let ctc_s = ctc_forward_score(&lp, v, *t0, *t1, &cand_ids);
+                if orig_ctc - ctc_s > 4.5 {
+                    continue;
+                }
+                let sc = ctc_s
+                    + alpha_uni * (0.5 * (lm.rescore_unigram(left, oov_pen) + lm.rescore_unigram(right, oov_pen)))
+                    + alpha_bi
+                        * (lm.rescore_bigram(&prev_low, left)
+                            + lm.rescore_bigram(left, right)
+                            + lm.rescore_bigram(right, &next_low))
+                    - 0.85;
+                if sc > best_score {
+                    best_score = sc;
+                    best_w = cand_full;
+                }
+            }
+        }
+
         out_words[idx] = best_w;
     }
-    out_words.join(" ")
+
+    // Second pass: repair spurious cursive mid-word spaces (e.g. "entering hum an" -> "entering human")
+    // when concatenating two adjacent tokens yields a strongly attested single word supported by acoustics.
+    let mut merged_out: Vec<String> = Vec::with_capacity(out_words.len());
+    let mut i = 0usize;
+    while i < out_words.len() {
+        if i + 1 < out_words.len()
+            && !out_words[i].contains(' ')
+            && !out_words[i + 1].contains(' ')
+            && let (Some((pfx_a, a, sfx_a)), Some((pfx_b, b, sfx_b))) = (
+                BigramLexiconLm::split_word_affixes(&out_words[i]),
+                BigramLexiconLm::split_word_affixes(&out_words[i + 1]),
+            )
+            && sfx_a.is_empty()
+            && pfx_b.is_empty()
+            && a.len() + b.len() >= 4
+        {
+            let al = a.to_ascii_lowercase();
+            let bl = b.to_ascii_lowercase();
+            let merged_low = format!("{al}{bl}");
+            let mc = lm.lower_count(&merged_low);
+            let min_part = lm.lower_count(&al).min(lm.lower_count(&bl));
+            if mc >= 80 && min_part <= 10 && lm.rescore_bigram(&al, &bl) == 0.0 {
+                let t0 = spans[i].1;
+                let t1 = spans[i + 1].2;
+                let pair_str = format!("{} {}", out_words[i], out_words[i + 1]);
+                let merged_core = match_word_case(a, &merged_low);
+                let merged_str = format!("{pfx_a}{merged_core}{sfx_b}");
+                orig_ids.clear();
+                cand_ids.clear();
+                let mut ok = true;
+                for ch in pair_str.chars() {
+                    if let Some(&cid) = char_to_id.get(&ch) {
+                        orig_ids.push(cid);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                for ch in merged_str.chars() {
+                    if let Some(&cid) = char_to_id.get(&ch) {
+                        cand_ids.push(cid);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && t1 > t0 {
+                    let prev_low = merged_out
+                        .last()
+                        .and_then(|w| BigramLexiconLm::strip_word_core(w))
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_else(|| "<s>".to_string());
+                    let next_low = if i + 2 < out_words.len() {
+                        BigramLexiconLm::strip_word_core(&out_words[i + 2])
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_else(|| "</s>".to_string())
+                    } else {
+                        "</s>".to_string()
+                    };
+                    let pair_ctc = ctc_forward_score(&lp, v, t0, t1, &orig_ids);
+                    let merged_ctc = ctc_forward_score(&lp, v, t0, t1, &cand_ids);
+                    let pair_sc = pair_ctc
+                        + alpha_uni * 0.5 * (lm.rescore_unigram(&al, oov_pen) + lm.rescore_unigram(&bl, oov_pen))
+                        + alpha_bi * (lm.rescore_bigram(&prev_low, &al) + lm.rescore_bigram(&bl, &next_low));
+                    let merged_sc = merged_ctc
+                        + alpha_uni * lm.rescore_unigram(&merged_low, oov_pen)
+                        + alpha_bi * (lm.rescore_bigram(&prev_low, &merged_low) + lm.rescore_bigram(&merged_low, &next_low));
+                    if pair_ctc - merged_ctc <= 3.5 && merged_sc > pair_sc + 0.90 {
+                        merged_out.push(merged_str);
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        merged_out.push(out_words[i].clone());
+        i += 1;
+    }
+    merged_out.join(" ")
 }
 
 pub struct HtrModel {
@@ -1244,6 +1553,20 @@ impl HtrModel {
     }
 
     pub fn recognize_line(&self, strokes: &[Vec<[f32; 2]>]) -> Result<String, String> {
+        if let Some(chunks) = split_dense_line(strokes) {
+            let mut parts = Vec::with_capacity(chunks.len());
+            for chunk in &chunks {
+                let part = self.recognize_single_chunk(chunk)?;
+                if !part.is_empty() {
+                    parts.push(part);
+                }
+            }
+            return Ok(parts.join(" "));
+        }
+        self.recognize_single_chunk(strokes)
+    }
+
+    fn recognize_single_chunk(&self, strokes: &[Vec<[f32; 2]>]) -> Result<String, String> {
         let cfg = &self.frec.header.config;
         let d = cfg.d_model;
         let nhead = cfg.nhead;
@@ -1289,7 +1612,7 @@ impl HtrModel {
             valid_out,
             vocab,
             self.lm.as_ref(),
-            20,
+            32,
             0.70,
             1.25,
         );
@@ -1332,6 +1655,9 @@ mod tests {
         let mut words_lower = HashMap::new();
         for &(w, c) in &[
             ("the", 50_000u32),
+            ("in", 25_000),
+            ("and", 30_000),
+            ("ard", 2), // obscure /usr/share/dict/words entry with count == 2
             ("escaped", 800),
             ("assistance", 600),
             ("extend", 500),
@@ -1398,5 +1724,73 @@ mod tests {
         logits2[(t2 - 1) * v] = 8.0;
         let kept = rescore_oov_words(&logits2, t2, v, oov, &lm, &char_to_id);
         assert_eq!(kept, oov, "genuine OOV token must stay untouched");
+
+        // Rare dictionary entry (`count == 2`, like `/usr/share/dict/words` "ard") with strong
+        // acoustic support for common "and" should snap to "and".
+        let rare = "ard";
+        let t3 = rare.len() * 2 + 1;
+        let mut logits3 = vec![-6.0_f32; t3 * v];
+        for (ci, ch) in rare.chars().enumerate() {
+            logits3[(ci * 2) * v] = 5.0;
+            logits3[(ci * 2 + 1) * v + char_to_id[&ch]] = 5.0;
+            if ch == 'r' {
+                logits3[(ci * 2 + 1) * v + char_to_id[&'n']] = 4.3;
+            }
+        }
+        logits3[(t3 - 1) * v] = 5.0;
+        let fixed_rare = rescore_oov_words(&logits3, t3, v, rare, &lm, &char_to_id);
+        assert_eq!(fixed_rare, "and", "rare count<=2 cursive slip should snap to common 'and'");
+
+        // Merged cursive OOV word "inthe" with space logit between 'n' and 't' splits to "in the".
+        let merged = "inthe";
+        let t4 = merged.len() * 2 + 2;
+        let mut logits4 = vec![-6.0_f32; t4 * v];
+        for (ci, ch) in merged.chars().enumerate() {
+            let slot = if ci >= 2 { ci * 2 + 2 } else { ci * 2 + 1 };
+            logits4[(slot - 1) * v] = 5.0;
+            logits4[slot * v + char_to_id[&ch]] = 5.0;
+        }
+        logits4[4 * v + char_to_id[&' ']] = 4.0;
+        logits4[4 * v] = 4.5;
+        logits4[(t4 - 1) * v] = 5.0;
+        let split = rescore_oov_words(&logits4, t4, v, merged, &lm, &char_to_id);
+        assert_eq!(split, "in the", "merged OOV 'inthe' with space acoustics should split to 'in the'");
+    }
+
+    #[test]
+    fn cursive_line_segmentation_and_dense_line_chunking() {
+        // Two adjacent cursive lines whose tall ascender/descender loops approach each other
+        // must remain two distinct lines via core vertical spans.
+        let mut line1 = Vec::new();
+        for i in 0..16 {
+            let x = 20.0 + i as f32 * 8.0;
+            let y = if i == 6 { 76.0 } else { 42.0 + (i % 2) as f32 * 6.0 }; // deep 'g' descender
+            line1.push([x, y]);
+        }
+        let mut line2 = Vec::new();
+        for i in 0..16 {
+            let x = 20.0 + i as f32 * 8.0;
+            let y = if i == 6 { 64.0 } else { 98.0 + (i % 2) as f32 * 6.0 }; // tall 'h' ascender
+            line2.push([x, y]);
+        }
+        let lines = segment_lines(&[line1, line2]);
+        assert_eq!(lines.len(), 2, "adjacent cursive lines with touching ascender/descender loops must stay separate");
+
+        // A very long dense cursive line (exceeding MAX_POINTS at step 0.08) splits cleanly at word gaps.
+        let mut dense = Vec::new();
+        for word in 0..12 {
+            let base_x = word as f32 * 140.0;
+            let mut stroke = Vec::new();
+            for i in 0..40 {
+                let x = base_x + i as f32 * 2.5;
+                let y = 50.0 + (i as f32 * 0.9).sin() * 14.0;
+                stroke.push([x, y]);
+            }
+            dense.push(stroke);
+        }
+        let chunks = split_dense_line(&dense).expect("long dense cursive line should chunk at word gaps");
+        assert!(chunks.len() >= 2);
+        let total_strokes: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total_strokes, dense.len());
     }
 }

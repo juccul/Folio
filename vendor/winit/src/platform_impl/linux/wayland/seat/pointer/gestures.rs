@@ -65,7 +65,7 @@ impl Dispatch<ZwpPointerGesturePinchV1, PinchData> for WinitState {
             },
             zwp_pointer_gesture_pinch_v1::Event::Update { scale, rotation, .. } => {
                 let Some((window_id, last)) = pinch.as_mut() else { return };
-                let delta = if *last > 0. && scale > 0. { scale / *last - 1. } else { 0. };
+                let delta = if *last > 0. && scale > 0. { (scale / *last).ln() } else { 0. };
                 *last = scale;
                 let (window_id, phase) = (*window_id, TouchPhase::Moved);
                 let sink = &mut state.events_sink;

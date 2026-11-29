@@ -1,3 +1,16 @@
+# Folio 0.2.9
+
+Both Linux and Windows move to 0.2.9 together, with anchored canvas zooming, more reliable auto-math and cursive recognition, and document-picker fixes.
+
+- **Anchored trackpad & scrollwheel zoom**: unified trackpad pinch sensitivity across Linux and Windows, removed unintended canvas rotation during Linux trackpad pinches, and fixed scrollwheel and trackpad zoom anchoring so zooming in and out stays pinned to the pointer and matches GPUI's eased wheel feel.
+- **Auto Math reliability**: improved recognition and evaluation of handwritten equations (including multi-beam fallback and single-stroke `1` normalization), prevented `+` crossbars from triggering false `=` detections, and tightened row/column isolation so closely spaced equations solve reliably without bleeding into neighbors.
+- **Cursive handwriting recognition**: use un-smoothed raw strokes while skipping highlighter strokes, cluster dense cursive lines on core body spans with word-gap chunking, widen CTC beam search, and improve cursive lexicon rescoring for merged or split words.
+- **Document picker (Ctrl+T)**: long document titles now truncate cleanly inside the preview pane instead of overflowing its right edge, and `Ctrl+N` creates a new notebook directly from the picker.
+
+Windows x64 setup EXE and portable ZIP, Linux x86_64 Flatpak (signed remote and bundle), Linux desktop archive, signed `folio-update.json`, checksums and complete corresponding source.
+
+Database schema remains 6 and document format remains 4. See [UPDATES.md](UPDATES.md) for installation and recovery.
+
 # Folio 0.2.8
 
 Both Linux and Windows move to 0.2.8 together, including the 0.2.7 Linux application-id fix.

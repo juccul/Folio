@@ -111,6 +111,16 @@ impl Engine {
         self.pool.install(|| model.recognize(strokes, 128))
     }
 
+    pub fn recognize_math_nbest(
+        &mut self,
+        strokes: &[Vec<[f32; 2]>],
+        nbest: usize,
+    ) -> Result<Vec<String>, String> {
+        self.ensure_math()?;
+        let model = self.math.as_ref().unwrap();
+        self.pool.install(|| model.recognize_nbest(strokes, 128, nbest))
+    }
+
     pub fn recognize_text(&mut self, strokes: &[Vec<[f32; 2]>]) -> Result<String, String> {
         self.ensure_htr()?;
         let model = self.htr.as_ref().unwrap();
@@ -222,6 +232,8 @@ mod tests {
         if htr_path.is_file() {
             #[derive(Deserialize)]
             struct HtrItem {
+                #[serde(default)]
+                source: String,
                 text: String,
                 strokes: Vec<Vec<[f32; 2]>>,
             }
@@ -233,6 +245,8 @@ mod tests {
             let mut em = 0usize;
             let mut ed = 0usize;
             let mut ch = 0usize;
+            let (mut dw_em, mut dw_ed, mut dw_ch, mut dw_n) = (0usize, 0usize, 0usize, 0usize);
+            let (mut br_em, mut br_ed, mut br_ch, mut br_n) = (0usize, 0usize, 0usize, 0usize);
             let mut times_ms = Vec::with_capacity(items.len());
             for it in &items {
                 let t0 = Instant::now();
@@ -240,11 +254,24 @@ mod tests {
                 let model = engine.htr.as_ref().unwrap();
                 let pred = engine.pool.install(|| model.recognize_line(&it.strokes)).unwrap();
                 times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let d = char_edit_distance(&it.text, &pred);
+                let nch = it.text.chars().count().max(1);
                 if it.text == pred {
                     em += 1;
                 }
-                ed += char_edit_distance(&it.text, &pred);
-                ch += it.text.chars().count().max(1);
+                ed += d;
+                ch += nch;
+                if it.source == "deepwriting" {
+                    dw_n += 1;
+                    if it.text == pred { dw_em += 1; }
+                    dw_ed += d;
+                    dw_ch += nch;
+                } else if it.source == "brush" {
+                    br_n += 1;
+                    if it.text == pred { br_em += 1; }
+                    br_ed += d;
+                    br_ch += nch;
+                }
             }
             times_ms.sort_by(f64::total_cmp);
             let med = times_ms[times_ms.len() / 2];
@@ -257,6 +284,22 @@ mod tests {
                 med,
                 p95
             );
+            if dw_n > 0 {
+                println!(
+                    "  [DeepWriting] n={} EM={:.2}% CER={:.2}%",
+                    dw_n,
+                    100.0 * dw_em as f64 / dw_n as f64,
+                    100.0 * dw_ed as f64 / dw_ch as f64,
+                );
+            }
+            if br_n > 0 {
+                println!(
+                    "  [BRUSH]       n={} EM={:.2}% CER={:.2}%",
+                    br_n,
+                    100.0 * br_em as f64 / br_n as f64,
+                    100.0 * br_ed as f64 / br_ch as f64,
+                );
+            }
         }
     }
 }

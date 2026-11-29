@@ -133,8 +133,8 @@ impl Service {
         if self.sender.is_some() {
             return self.sender.as_ref();
         }
-        // A speculative prewarm, auto-math trigger, and manual request can coexist.
-        let (sender, jobs) = mpsc::sync_channel::<Work>(4);
+        // A speculative prewarm, auto-math triggers, and manual requests can coexist.
+        let (sender, jobs) = mpsc::sync_channel::<Work>(32);
         let tx = self.tx.clone();
         let auto_math_tx = self.auto_math_tx.clone();
         let progress = self.progress.clone();
@@ -595,16 +595,32 @@ fn request_strokes(task: &Task) -> Vec<Vec<[f32; 2]>> {
             let Object::Stroke(stroke) = object.as_ref() else {
                 return None;
             };
-            Some(
-                stroke
-                    .display_path()
-                    .iter()
-                    .map(|point| {
-                        let point = stroke.transform.apply(point.position);
-                        [point.x, point.y]
-                    })
-                    .collect(),
-            )
+            if stroke.style.tool == InkTool::Highlighter {
+                return None;
+            }
+            if !stroke.raw.is_empty() {
+                Some(
+                    stroke
+                        .raw
+                        .iter()
+                        .map(|point| {
+                            let point = stroke.transform.apply(point.position());
+                            [point.x, point.y]
+                        })
+                        .collect(),
+                )
+            } else {
+                Some(
+                    stroke
+                        .display_path()
+                        .iter()
+                        .map(|point| {
+                            let point = stroke.transform.apply(point.position);
+                            [point.x, point.y]
+                        })
+                        .collect(),
+                )
+            }
         })
         .collect()
 }

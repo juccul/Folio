@@ -161,38 +161,143 @@ fn format_answer_latex(answer: &str) -> String {
     answer.to_string()
 }
 
+/// Ensure a geometrically detected trailing-`=` candidate ends with `=` for evaluation.
+/// The math recognizer sometimes omits a dangling `=` (rare in training data) or confuses it
+/// with `-` / `\equiv`.
+fn coerce_trailing_equals(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['.', ',']).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.ends_with('=') {
+        return Some(trimmed.to_string());
+    }
+    // Reject expressions that already have an RHS after `=` (e.g. `2+2=4`), unless the `=`
+    // is inside parentheses like `P(X=3)`.
+    let mut depth = 0usize;
+    let mut has_top_eq = false;
+    for ch in trimmed.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => {
+                has_top_eq = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if has_top_eq {
+        return None;
+    }
+    if let Some(stem) = trimmed.strip_suffix("\\equiv") {
+        let stem = stem.trim();
+        return (!stem.is_empty()).then(|| format!("{stem} ="));
+    }
+    if let Some(stem) = trimmed.strip_suffix("\\approx") {
+        let stem = stem.trim();
+        return (!stem.is_empty()).then(|| format!("{stem} ="));
+    }
+    Some(format!("{trimmed} ="))
+}
+
 impl AutoMathJob {
     /// Run pure-Rust stroke recognition + numeric/algebra evaluation on the worker thread.
     pub(crate) fn run(
         self,
         engine: &mut folio_recognition::Engine,
     ) -> Option<AutoMathCompletion> {
-        let recognized = engine.recognize_math(&self.candidate.strokes).ok()?;
-        let mut used_context: Vec<String> = Vec::new();
-        let (lhs_latex, answer) = if needs_page_variables(&recognized)
-            && !self.page_equations.is_empty()
-        {
-            let mut recognized_eqs = Vec::with_capacity(self.page_equations.len());
-            for eq in &self.page_equations {
-                if let Ok(latex) = engine.recognize_math(&eq.strokes) {
-                    recognized_eqs.push(latex);
-                }
-            }
-            let direct = evaluate_trailing_equals(&recognized, &self.variables);
-            let with_eqs =
-                evaluate_trailing_equals_with_equations(&recognized, &self.variables, &recognized_eqs)?;
-            // Only display page context when page equations actually contributed to the result.
-            if direct.as_ref().map(|(_, a)| a) != Some(&with_eqs.1) {
-                for eq in &recognized_eqs {
-                    if !eq.trim().is_empty() {
-                        used_context.push(eq.trim().to_string());
+        let mut candidates = engine
+            .recognize_math_nbest(&self.candidate.strokes, 5)
+            .ok()?;
+        let mut recognized_eqs_cache: Option<Vec<String>> = None;
+
+        let try_candidates = |cands: &[String],
+                              engine: &mut folio_recognition::Engine,
+                              eq_cache: &mut Option<Vec<String>>|
+         -> Option<(String, String, Vec<String>)> {
+            // First pass: candidates that already end with `=` as recognized.
+            // Second pass: candidates where the model dropped/confused the trailing `=`.
+            for allow_coerced in [false, true] {
+                for raw in cands {
+                    let trimmed = raw.trim();
+                    let normalized = if !allow_coerced {
+                        if !trimmed.ends_with('=') {
+                            continue;
+                        }
+                        trimmed.to_string()
+                    } else {
+                        if trimmed.ends_with('=') {
+                            continue;
+                        }
+                        let Some(c) = coerce_trailing_equals(trimmed) else {
+                            continue;
+                        };
+                        c
+                    };
+                    let mut used_context: Vec<String> = Vec::new();
+                    let eval = if needs_page_variables(&normalized)
+                        && !self.page_equations.is_empty()
+                    {
+                        let recognized_eqs = eq_cache.get_or_insert_with(|| {
+                            let mut out = Vec::with_capacity(self.page_equations.len());
+                            for eq in &self.page_equations {
+                                if let Ok(latex) = engine.recognize_math(&eq.strokes) {
+                                    out.push(latex);
+                                }
+                            }
+                            out
+                        });
+                        let direct = evaluate_trailing_equals(&normalized, &self.variables);
+                        let with_eqs = evaluate_trailing_equals_with_equations(
+                            &normalized,
+                            &self.variables,
+                            recognized_eqs,
+                        );
+                        if let Some(res) = with_eqs {
+                            if direct.as_ref().map(|(_, a)| a) != Some(&res.1) {
+                                for eq in recognized_eqs.iter() {
+                                    if !eq.trim().is_empty() {
+                                        used_context.push(eq.trim().to_string());
+                                    }
+                                }
+                            }
+                            Some(res)
+                        } else {
+                            None
+                        }
+                    } else {
+                        evaluate_trailing_equals(&normalized, &self.variables)
+                    };
+                    if let Some((lhs_latex, answer)) = eval {
+                        return Some((lhs_latex, answer, used_context));
                     }
                 }
             }
-            with_eqs
-        } else {
-            evaluate_trailing_equals(&recognized, &self.variables)?
+            None
         };
+
+        // 1. Try top-5 beams on full strokes (LHS + `=`).
+        let solved = try_candidates(&candidates, engine, &mut recognized_eqs_cache).or_else(|| {
+            // 2. Fallback: recognize LHS strokes alone (without the dangling `=` bars, which are
+            //    out-of-distribution for MathWriting and can confuse short expressions like `1+1=`).
+            let lhs_len = self.candidate.lhs_ids.len().min(self.candidate.strokes.len());
+            if lhs_len == 0 || lhs_len >= self.candidate.strokes.len() {
+                return None;
+            }
+            let lhs_cands = engine
+                .recognize_math_nbest(&self.candidate.strokes[..lhs_len], 5)
+                .ok()?;
+            candidates.clear();
+            for c in lhs_cands {
+                if let Some(with_eq) = coerce_trailing_equals(&c) {
+                    candidates.push(with_eq);
+                }
+            }
+            try_candidates(&candidates, engine, &mut recognized_eqs_cache)
+        });
+
+        let (lhs_latex, answer, used_context) = solved?;
         let detected_latex = format!("{lhs_latex} = {}", format_answer_latex(&answer));
         let vector = crate::math_solver::typeset(&detected_latex).ok();
         let context_latex = (!used_context.is_empty()).then(|| used_context.join(",\\; "));
@@ -259,8 +364,9 @@ impl Controller {
         None
     }
 
-    /// Collect stroke IDs belonging to intact previously solved equations on the current page.
-    /// If the user erases an equation's `=`, its LHS strokes automatically become eligible again.
+    /// Collect stroke IDs belonging to intact previously solved equations on the current page
+    /// (including their synthesized answer strokes so adjacent columns/rows never bleed together).
+    /// If the user erases an equation's `=` or undoes its answer, its strokes become eligible again.
     fn active_consumed_lhs_ids(&self) -> HashSet<Id> {
         let page = self.page();
         let hidden = page.hidden_sources();
@@ -272,13 +378,39 @@ impl Controller {
                 && page.objects.contains_key(&row.eq_ids.1)
                 && !hidden.contains(&row.eq_ids.0)
                 && !hidden.contains(&row.eq_ids.1)
+                && row
+                    .answer_ids
+                    .iter()
+                    .any(|id| page.objects.contains_key(id) && !hidden.contains(id))
             {
                 ids.insert(row.eq_ids.0);
                 ids.insert(row.eq_ids.1);
                 ids.extend(row.lhs_ids.iter().copied());
+                ids.extend(row.answer_ids.iter().copied());
             }
         }
         ids
+    }
+
+    /// Whether `pair` belongs to an auto-solved row whose answer is still present on the page.
+    fn pair_already_solved(&self, pair: (Id, Id)) -> bool {
+        if !self.auto_math_solved_eqs.contains(&pair) {
+            return false;
+        }
+        let page = self.page();
+        let hidden = page.hidden_sources();
+        // If we still track the row, allow re-solving when its answer was undone or erased.
+        if let Some(row) = self.auto_math_solved_rows.iter().rev().find(|row| {
+            row.note == self.active
+                && row.page == page.id
+                && canonical_pair(row.eq_ids.0, row.eq_ids.1) == pair
+        }) {
+            return row
+                .answer_ids
+                .iter()
+                .any(|id| page.objects.contains_key(id) && !hidden.contains(id));
+        }
+        true
     }
 
     /// Called immediately after committing a freehand pen stroke (non-highlighter, non-shape).
@@ -306,7 +438,7 @@ impl Controller {
             return;
         };
         let pair = canonical_pair(candidate.eq_ids.0, candidate.eq_ids.1);
-        if self.auto_math_solved_eqs.contains(&pair) {
+        if self.pair_already_solved(pair) {
             return;
         }
         let variables = self.math_variables().unwrap_or_default();
@@ -380,7 +512,7 @@ impl Controller {
             }
             // Verify both `=` bars are still present and haven't already been solved.
             let pair = canonical_pair(done.candidate.eq_ids.0, done.candidate.eq_ids.1);
-            if self.auto_math_solved_eqs.contains(&pair) {
+            if self.pair_already_solved(pair) {
                 continue;
             }
             let page = self.page();
@@ -1042,6 +1174,80 @@ mod tests {
         let big_eq_bot = make_stroke(&[(840., 830.), (1040., 832.)], &style);
         commit_raw(&mut app, vec![big_eq_bot.clone()]);
         let _ = detect_equals_equation(app.session(), &big_eq_bot, &empty, &empty);
+
+        // Side-by-side columns (`3+1=4   4+4=`): the left column's RHS answer `4` must NOT
+        // bleed into the right column's LHS, and the right column must NOT falsely block
+        // `right_side_is_clear` when an equation is written in the left column next to it.
+        let col_left = vec![
+            make_stroke(&[(100., 1620.), (122., 1620.), (108., 1638.), (122., 1656.), (100., 1656.)], &style), // 3
+            make_stroke(&[(140., 1624.), (140., 1652.)], &style), // + vert
+            make_stroke(&[(128., 1638.), (152., 1638.)], &style), // + horiz
+            make_stroke(&[(166., 1620.), (166., 1656.)], &style), // 1
+            make_stroke(&[(180., 1632.), (202., 1632.)], &style), // = top
+            make_stroke(&[(180., 1644.), (202., 1644.)], &style), // = bot
+            make_stroke(&[(216., 1620.), (214., 1640.), (234., 1640.)], &style), // RHS answer 4 (L)
+            make_stroke(&[(228., 1620.), (228., 1656.)], &style), // RHS answer 4 (stem)
+        ];
+        commit_raw(&mut app, col_left);
+        let col_right = vec![
+            make_stroke(&[(292., 1620.), (290., 1640.), (310., 1640.)], &style), // 4 (L)
+            make_stroke(&[(304., 1620.), (304., 1656.)], &style), // 4 (stem)
+            make_stroke(&[(326., 1624.), (326., 1652.)], &style), // + vert
+            make_stroke(&[(314., 1638.), (338., 1638.)], &style), // + horiz
+            make_stroke(&[(352., 1620.), (350., 1640.), (370., 1640.)], &style), // 4 (L)
+            make_stroke(&[(364., 1620.), (364., 1656.)], &style), // 4 (stem)
+            make_stroke(&[(382., 1632.), (404., 1632.)], &style), // = top
+        ];
+        commit_raw(&mut app, col_right);
+        let col_right_eq_bot = make_stroke(&[(382., 1644.), (404., 1644.)], &style);
+        commit_raw(&mut app, vec![col_right_eq_bot.clone()]);
+        let col_right_cand =
+            detect_equals_equation(app.session(), &col_right_eq_bot, &empty, &empty)
+                .expect("right-column equation next to left-column solved equation should detect");
+        assert_eq!(
+            col_right_cand.strokes.len(),
+            8,
+            "right-column 4+4= must gather only its own 6 LHS strokes + 2 '=' bars, not left column's RHS '4'"
+        );
+
+        // Left-column `1+1=` directly left of right-column `3+3=6` (~65 px away) must stay clear.
+        let right_col_row2 = vec![
+            make_stroke(&[(270., 1720.), (292., 1720.), (278., 1738.), (292., 1756.), (270., 1756.)], &style), // 3
+            make_stroke(&[(310., 1724.), (310., 1752.)], &style),
+            make_stroke(&[(298., 1738.), (322., 1738.)], &style),
+            make_stroke(&[(336., 1720.), (358., 1720.), (344., 1738.), (358., 1756.), (336., 1756.)], &style), // 3
+        ];
+        commit_raw(&mut app, right_col_row2);
+        let left_col_1plus1 = vec![
+            make_stroke(&[(110., 1720.), (108., 1748.), (114., 1756.)], &style), // slightly curved 1
+            make_stroke(&[(134., 1724.), (134., 1752.)], &style), // + vert
+            make_stroke(&[(122., 1738.), (146., 1738.)], &style), // + horiz
+            make_stroke(&[(160., 1720.), (158., 1748.), (164., 1756.)], &style), // slightly curved 1
+            make_stroke(&[(178., 1732.), (200., 1734.)], &style), // = top
+        ];
+        commit_raw(&mut app, left_col_1plus1);
+        let left_col_eq_bot = make_stroke(&[(178., 1744.), (200., 1746.)], &style);
+        commit_raw(&mut app, vec![left_col_eq_bot.clone()]);
+        let left_1plus1_cand =
+            detect_equals_equation(app.session(), &left_col_eq_bot, &empty, &empty)
+                .expect("left-column 1+1= next to a separate right column must still detect");
+        assert_eq!(left_1plus1_cand.strokes.len(), 6);
+
+        // End-to-end recognition + evaluation of slightly curved `1+1=` with the bundled math pack.
+        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recognition/pack.json");
+        if folio_recognition::Engine::pack_ready(&pack) {
+            let mut engine = folio_recognition::Engine::open(&pack).expect("open bundled pack");
+            let job = AutoMathJob {
+                pack,
+                note: app.active,
+                page: app.page().id,
+                candidate: left_1plus1_cand,
+                variables: BTreeMap::new(),
+                page_equations: Vec::new(),
+            };
+            let done = job.run(&mut engine).expect("curved 1+1= must auto-solve");
+            assert_eq!(done.answer, "2");
+        }
 
         let _ = std::fs::remove_dir_all(root);
     }

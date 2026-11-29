@@ -3007,7 +3007,11 @@ impl NotesView {
                     format!("{:.0}%", zoom * 100.),
                     // The zoom a glide is heading for, so each step rolls
                     // once; a pinch changes it every frame and just shows it.
-                    if self.pinching {
+                    if self.pinching
+                        || self
+                            .last_wheel_magnify
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+                    {
                         div().child(format!("{:.0}%", zoom * 100.)).into_any_element()
                     } else {
                         let target = self.canvas_ease.target.map_or(zoom, |t| t.zoom);

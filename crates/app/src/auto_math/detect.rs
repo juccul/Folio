@@ -95,8 +95,8 @@ fn bar_metrics(stroke: &InkStroke, order: usize) -> Option<BarMetrics> {
     let bounds = Rect::from_points(pts.iter().copied());
     let w = bounds.width();
     let h = bounds.height();
-    // Allow compact bars and natural hand slant (~33°) while rejecting vertical strokes and loops.
-    if w < 4.5 || w < h * 1.15 {
+    // Allow compact bars and natural hand slant (~36°) while rejecting vertical strokes and loops.
+    if w < 4.0 || w < h * 1.05 {
         return None;
     }
     let first = pts[0];
@@ -105,7 +105,7 @@ fn bar_metrics(stroke: &InkStroke, order: usize) -> Option<BarMetrics> {
     let raw_dy = last.y - first.y;
     let dx = raw_dx.abs();
     let dy = raw_dy.abs();
-    if dx < 3.8 || dy > dx * 0.65 {
+    if dx < 3.4 || dy > dx * 0.72 {
         return None;
     }
     let chord = first.distance(last);
@@ -113,7 +113,7 @@ fn bar_metrics(stroke: &InkStroke, order: usize) -> Option<BarMetrics> {
     for pair in pts.windows(2) {
         path_len += pair[0].distance(pair[1]);
     }
-    if path_len < 1e-3 || chord < w * 0.72 || chord / path_len < 0.80 {
+    if path_len < 1e-3 || chord < w * 0.65 || chord / path_len < 0.72 {
         return None;
     }
     // Reject bent shapes like `√` whose interior dips far away from the start->end chord.
@@ -122,7 +122,7 @@ fn bar_metrics(stroke: &InkStroke, order: usize) -> Option<BarMetrics> {
         .iter()
         .map(|p| ((p.x - first.x) * raw_dy - (p.y - first.y) * raw_dx).abs() * inv_chord)
         .fold(0.0_f32, f32::max);
-    if max_dev > (w * 0.24).max(4.0) {
+    if max_dev > (w * 0.26).max(4.5) {
         return None;
     }
     let slope = if raw_dx >= 0.0 {
@@ -144,23 +144,52 @@ fn bar_metrics(stroke: &InkStroke, order: usize) -> Option<BarMetrics> {
 fn bars_form_equals(a: BarMetrics, b: BarMetrics) -> bool {
     let min_w = a.w.min(b.w);
     let max_w = a.w.max(b.w);
-    if min_w / max_w < 0.32 {
+    if min_w / max_w < 0.30 {
         return false;
     }
     // Allow natural slight opposing wrist slant (e.g. top bar down-right, bottom bar up-right).
-    if (a.slope - b.slope).abs() > 0.78 {
+    if (a.slope - b.slope).abs() > 0.82 {
         return false;
     }
     let x_overlap = a.bounds.max.x.min(b.bounds.max.x) - a.bounds.min.x.max(b.bounds.min.x);
-    if x_overlap < min_w * 0.25 {
+    if x_overlap < min_w * 0.18 {
         return false;
     }
-    if (a.cx - b.cx).abs() > max_w * 0.52 {
+    if (a.cx - b.cx).abs() > max_w * 0.60 {
         return false;
     }
     let avg_w = 0.5 * (a.w + b.w);
     let dy = (a.cy - b.cy).abs();
-    dy >= 2.5 && dy >= avg_w * 0.10 && dy <= avg_w * 2.25
+    dy >= 2.2 && dy >= avg_w * 0.08 && dy <= avg_w * 2.25
+}
+
+/// Whether a horizontal bar is crossed by a taller vertical stroke (e.g. a `+` crossbar),
+/// so it must not be paired as an `=` bar.
+fn is_crossed_by_vertical(
+    session: &Session,
+    bar: BarMetrics,
+    hidden: &HashSet<Id>,
+) -> bool {
+    let page = session.page();
+    let probe = bar.bounds.expand(3.0);
+    session.index.query(probe).into_iter().any(|oid| {
+        if oid == bar.id || hidden.contains(&oid) {
+            return false;
+        }
+        let Some(Object::Stroke(st)) = page.objects.get(&oid).map(|o| o.as_ref()) else {
+            return false;
+        };
+        if st.style.tool == InkTool::Highlighter {
+            return false;
+        }
+        let b = st.bounds();
+        let cx = b.center().x;
+        cx >= bar.bounds.min.x
+            && cx <= bar.bounds.max.x
+            && b.height() > bar.bounds.height().max(4.0) * 1.5
+            && b.min.y < bar.cy - 2.5
+            && b.max.y > bar.cy + 2.5
+    })
 }
 
 /// Check whether the horizontal band immediately to the right of `eq_bounds` is empty.
@@ -176,9 +205,9 @@ pub fn right_side_is_clear(
     let eq_cy = eq_bounds.center().y;
     let check_rect = Rect::new(
         eq_bounds.max.x + 1.5,
-        eq_cy - glyph_height * 0.42,
-        (eq_w * 3.0).max(glyph_height * 1.8),
-        glyph_height * 0.84,
+        eq_cy - glyph_height * 0.40,
+        (eq_w * 1.55).max(glyph_height * 0.90),
+        glyph_height * 0.80,
     );
     for id in session.index.query(check_rect) {
         if id == eq_ids.0 || id == eq_ids.1 || hidden.contains(&id) {
@@ -214,6 +243,9 @@ pub fn detect_equals_equation(
     let hidden = page.hidden_sources();
     let s2_order = session.order_positions.get(&stroke.id).copied()?;
     let bar2 = bar_metrics(stroke, s2_order)?;
+    if is_crossed_by_vertical(session, bar2, &hidden) {
+        return None;
+    }
 
     // Search nearby for a matching parallel horizontal bar forming `=`.
     let search = bar2.bounds.expand((bar2.w * 2.4).max(34.0));
@@ -237,6 +269,7 @@ pub fn detect_equals_equation(
         };
         if let Some(m) = bar_metrics(other, ord)
             && bars_form_equals(bar2, m)
+            && !is_crossed_by_vertical(session, m, &hidden)
         {
             // Ensure no non-bar stroke sits strictly between the two bars (e.g. fraction numerator
             // between a cap bar and a fraction bar, or middle digit between stacked fraction bars).
@@ -279,13 +312,16 @@ pub fn detect_equals_equation(
             .then_with(|| b.order.cmp(&a.order))
     });
     let bar1 = partners[0];
-    // Reject `≡` (three evenly-stacked bars on the same symbol), while still allowing
-    // a separate equation's bar sitting farther away on an adjacent row.
+    // Reject `≡` (three evenly-stacked bars drawn together on the same symbol), while still
+    // allowing a separate equation's bar sitting farther away on an adjacent row.
     if partners.len() >= 2 {
         let d0 = (bar1.cy - bar2.cy).abs();
         let d1 = (partners[1].cy - bar2.cy).abs();
+        let min_ord = bar1.order.min(bar2.order).min(partners[1].order);
+        let max_ord = bar1.order.max(bar2.order).max(partners[1].order);
         let same_triple = (bar1.cy < bar2.cy) != (partners[1].cy < bar2.cy)
             && d1 <= d0 * 1.65
+            && (max_ord - min_ord) <= 6
             && (bar1.bounds.min.x.max(partners[1].bounds.min.x)
                 <= bar1.bounds.max.x.min(partners[1].bounds.max.x));
         if same_triple {
@@ -462,11 +498,11 @@ pub fn detect_equals_equation(
         }
     }
 
-    let max_h_gap = (char_h * 2.4).max(eq_w * 2.6);
-    let row_core_y0 = eq_cy - char_h * 0.46;
-    let row_core_y1 = eq_cy + char_h * 0.46;
-    // Hard horizontal barrier at any earlier `=` sign on the same row so Pass 1 cannot hop over it.
-    let same_row_eq_barrier = cands
+    let first_h_gap = (char_h * 1.85).max(eq_w * 2.1);
+    let inner_h_gap = (char_h * 1.45).max(eq_w * 1.65);
+    // Hard horizontal barrier at any earlier `=` sign on the same row, extended rightward past
+    // that earlier equation's RHS answer so adjacent columns (`3+1=4   4+4=8`) never bleed together.
+    let mut same_row_eq_barrier = cands
         .iter()
         .enumerate()
         .filter(|&(i, c)| {
@@ -476,13 +512,65 @@ pub fn detect_equals_equation(
         })
         .map(|(_, c)| c.bounds.max.x)
         .reduce(f32::max);
+    if let Some(eq_bx) = same_row_eq_barrier {
+        // Collect same-row non-eq strokes lying strictly between the earlier `=` and our new `=`.
+        let mut between: Vec<(f32, f32)> = cands
+            .iter()
+            .enumerate()
+            .filter(|&(i, c)| {
+                !earlier_eq_bars[i]
+                    && c.bounds.center().x > eq_bx
+                    && c.bounds.max.x <= eq_bounds.min.x
+                    && c.bounds.center().y >= eq_cy - char_h * 0.65
+                    && c.bounds.center().y <= eq_cy + char_h * 0.65
+            })
+            .map(|(_, c)| (c.bounds.min.x, c.bounds.max.x))
+            .collect();
+        between.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Merge horizontally overlapping/touching strokes (e.g. multi-stroke digits like `4` or `14`).
+        let mut groups: Vec<(f32, f32)> = Vec::new();
+        for (x0, x1) in between {
+            if let Some(last) = groups.last_mut()
+                && x0 <= last.1 + char_h * 0.25
+            {
+                last.1 = last.1.max(x1);
+            } else {
+                groups.push((x0, x1));
+            }
+        }
+        // If the first group sits close to the earlier `=`, find the widest column gap after it
+        // and advance the barrier past the earlier equation's RHS answer.
+        if groups.len() >= 2 && (groups[0].0 - eq_bx) <= char_h * 1.15 {
+            let mut best_gap = 0.0_f32;
+            let mut split_x = eq_bx;
+            for pair in groups.windows(2) {
+                let gap = (pair[1].0 - pair[0].1).max(0.0);
+                if gap > best_gap {
+                    best_gap = gap;
+                    split_x = pair[0].1;
+                }
+            }
+            if best_gap >= char_h * 0.75 {
+                same_row_eq_barrier = Some(split_x);
+            }
+        }
+    }
     let mut selected: Vec<usize> = Vec::new();
     let mut picked = vec![false; cands.len()];
     let mut cluster_x0 = eq_bounds.min.x;
+    let mut running_cy = eq_cy;
+    let mut running_cy_weight = 2.0_f32;
 
     let mut progress = true;
     while progress && selected.len() < 128 {
         progress = false;
+        let max_gap = if selected.is_empty() {
+            first_h_gap
+        } else {
+            inner_h_gap
+        };
+        let row_core_y0 = running_cy - char_h * 0.46;
+        let row_core_y1 = running_cy + char_h * 0.46;
         for (i, c) in cands.iter().enumerate() {
             if picked[i] || earlier_eq_bars[i] {
                 continue;
@@ -491,16 +579,21 @@ pub fn detect_equals_equation(
                 continue;
             }
             let h_gap = (cluster_x0 - c.bounds.max.x).max(0.0);
-            if h_gap > max_h_gap {
+            if h_gap > max_gap {
                 continue;
             }
             let cy = c.bounds.center().y;
             let overlaps_row_core = c.bounds.max.y >= row_core_y0 && c.bounds.min.y <= row_core_y1;
-            let center_in_row = cy >= eq_cy - char_h * 0.56 && cy <= eq_cy + char_h * 0.56;
+            let center_in_row = cy >= running_cy - char_h * 0.56 && cy <= running_cy + char_h * 0.56;
             if overlaps_row_core || center_in_row {
                 picked[i] = true;
                 selected.push(i);
                 cluster_x0 = cluster_x0.min(c.bounds.min.x);
+                if !c.is_bar && c.bounds.height() >= char_h * 0.45 {
+                    running_cy = ((running_cy * running_cy_weight + cy) / (running_cy_weight + 1.0))
+                        .clamp(eq_cy - char_h * 0.28, eq_cy + char_h * 0.28);
+                    running_cy_weight = (running_cy_weight + 1.0).min(8.0);
+                }
                 progress = true;
                 if selected.len() >= 128 {
                     break;
@@ -544,24 +637,35 @@ pub fn detect_equals_equation(
         }
         let mut has_above = false;
         let mut has_below = false;
+        let other_eq_ys: Vec<f32> = cands
+            .iter()
+            .enumerate()
+            .filter(|&(k, c)| earlier_eq_bars[k] && (c.bounds.center().y - eq_cy).abs() > char_h * 0.75)
+            .map(|(_, c)| c.bounds.center().y)
+            .collect();
         for (ci, c) in cands.iter().enumerate() {
             if ci == bi || earlier_eq_bars[ci] {
                 continue;
             }
             let cx = c.bounds.center().x;
-            if cx < bar.bounds.min.x - char_h * 0.30 || cx > bar.bounds.max.x + char_h * 0.30 {
+            if cx < bar.bounds.min.x - char_h * 0.25 || cx > bar.bounds.max.x + char_h * 0.25 {
+                continue;
+            }
+            // Ignore strokes belonging to a separate stacked equation row that has its own `=`.
+            let c_cy = c.bounds.center().y;
+            if other_eq_ys.iter().any(|&oy| (c_cy - oy).abs() <= char_h * 0.52) {
                 continue;
             }
             let local_y = bar_y_at_x(&bar.pts, cx);
             let above_gap = local_y - c.bounds.max.y;
             let below_gap = c.bounds.min.y - local_y;
-            if c.bounds.center().y < local_y
+            if c_cy < local_y
                 && above_gap >= -char_h * 0.25
                 && above_gap <= char_h * 0.90
             {
                 has_above = true;
             }
-            if c.bounds.center().y > local_y
+            if c_cy > local_y
                 && below_gap >= -char_h * 0.25
                 && below_gap <= char_h * 0.90
             {

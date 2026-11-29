@@ -221,6 +221,19 @@ impl MathModel {
     }
 
     pub fn recognize(&self, strokes: &[Vec<[f32; 2]>], max_len: usize) -> Result<String, String> {
+        let mut results = self.recognize_nbest(strokes, max_len, 1)?;
+        Ok(results.pop().unwrap_or_default())
+    }
+
+    /// Recognize math strokes and return up to `nbest` unique LaTeX hypotheses ordered by
+    /// length-normalized log-probability (best first).
+    pub fn recognize_nbest(
+        &self,
+        strokes: &[Vec<[f32; 2]>],
+        max_len: usize,
+        nbest: usize,
+    ) -> Result<Vec<String>, String> {
+        let beam_width = nbest.clamp(3, 6);
         let cfg = &self.frec.header.config;
         let d = cfg.d_model;
         let nhead = cfg.nhead;
@@ -344,7 +357,6 @@ impl MathModel {
             });
         }
 
-        const BEAM_WIDTH: usize = 3;
         #[derive(Clone)]
         struct Beam {
             tokens: Vec<usize>,
@@ -386,7 +398,8 @@ impl MathModel {
             }
             // Candidates: (beam_idx, next_tok, new_score)
             let active_beams = beams.len();
-            let mut candidates: Vec<(usize, usize, f32)> = Vec::with_capacity(active_beams * (BEAM_WIDTH + 1));
+            let mut candidates: Vec<(usize, usize, f32)> =
+                Vec::with_capacity(active_beams * (beam_width + 1));
 
             for (bi, beam) in beams.iter_mut().enumerate() {
                 if beam.finished {
@@ -499,28 +512,28 @@ impl MathModel {
                 }
                 let log_z = max_v + sum_exp.max(1e-12).ln();
 
-                // Pick top BEAM_WIDTH tokens (skipping PAD/BOS/UNK so `<unk>` is never emitted)
-                let mut top = [(0usize, f32::NEG_INFINITY); BEAM_WIDTH];
+                // Pick top `beam_width` tokens (skipping PAD/BOS/UNK so `<unk>` is never emitted)
+                let mut top = vec![(0usize, f32::NEG_INFINITY); beam_width];
                 for (tid, &val) in logits.iter().enumerate() {
                     if tid == PAD_ID || tid == BOS_ID || tid == UNK_ID {
                         continue;
                     }
                     let lp = val - log_z;
-                    if lp > top[BEAM_WIDTH - 1].1 {
-                        top[BEAM_WIDTH - 1] = (tid, lp);
-                        let mut k = BEAM_WIDTH - 1;
+                    if lp > top[beam_width - 1].1 {
+                        top[beam_width - 1] = (tid, lp);
+                        let mut k = beam_width - 1;
                         while k > 0 && top[k].1 > top[k - 1].1 {
                             top.swap(k, k - 1);
                             k -= 1;
                         }
                     }
                 }
-                // Confidence-gated fast path: if top-1 has >97% probability and there is only 1 active beam,
-                // avoid unnecessary beam branching on completely unambiguous tokens.
-                let expand = if active_beams == 1 && top[0].1 > -0.03 {
+                // Confidence-gated fast path only for single-best mode; when nbest > 1
+                // always branch so ambiguous first strokes (like `1` vs `l`/`|`) explore alternatives.
+                let expand = if nbest <= 1 && active_beams == 1 && top[0].1 > -0.03 {
                     1
                 } else {
-                    BEAM_WIDTH
+                    beam_width
                 };
                 for &(tid, lp) in &top[..expand] {
                     if lp.is_finite() {
@@ -530,7 +543,7 @@ impl MathModel {
             }
 
             candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
-            candidates.truncate(BEAM_WIDTH);
+            candidates.truncate(beam_width);
 
             let mut next_beams = Vec::with_capacity(candidates.len());
             for (bi, tid, sc) in candidates {
@@ -549,22 +562,30 @@ impl MathModel {
             beams = next_beams;
         }
 
-        let best = beams
-            .into_iter()
-            .max_by(|a, b| {
-                let sa = a.score / (((a.tokens.len() + 1) as f32).powf(0.6));
-                let sb = b.score / (((b.tokens.len() + 1) as f32).powf(0.6));
-                sa.total_cmp(&sb)
-            })
-            .unwrap();
-        let out_ids = best.tokens;
+        beams.sort_by(|a, b| {
+            let sa = a.score / (((a.tokens.len() + 1) as f32).powf(0.6));
+            let sb = b.score / (((b.tokens.len() + 1) as f32).powf(0.6));
+            sb.total_cmp(&sa)
+        });
 
         let vocab = &self.frec.header.vocab;
-        let toks: Vec<&str> = out_ids
-            .iter()
-            .filter(|&&id| id != PAD_ID && id != BOS_ID && id != EOS_ID && id < vocab.len())
-            .map(|&id| vocab[id].as_str())
-            .collect();
-        Ok(detokenize_latex(&toks))
+        let limit = nbest.max(1);
+        let mut results = Vec::with_capacity(limit);
+        for beam in beams {
+            let toks: Vec<&str> = beam
+                .tokens
+                .iter()
+                .filter(|&&id| id != PAD_ID && id != BOS_ID && id != EOS_ID && id < vocab.len())
+                .map(|&id| vocab[id].as_str())
+                .collect();
+            let latex = detokenize_latex(&toks);
+            if !results.contains(&latex) {
+                results.push(latex);
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(results)
     }
 }
