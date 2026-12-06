@@ -242,7 +242,23 @@ def retry_rename(source, destination, attempts=20, delay=0.25):
 
 
 def install(intent, job, windows):
+    previous_cwd = None
+    try:
+        previous_cwd = os.getcwd()
+    except OSError:
+        pass
     os.chdir(job)
+    try:
+        _install_body(intent, job, windows)
+    finally:
+        if previous_cwd and os.path.isdir(previous_cwd):
+            try:
+                os.chdir(previous_cwd)
+            except OSError:
+                pass
+
+
+def _install_body(intent, job, windows):
     root = resolved(intent['root'])
     data = resolved(intent['data'])
     package = resolved(intent['package'])
