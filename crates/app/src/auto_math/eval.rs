@@ -767,7 +767,10 @@ fn tokenize(input: &str) -> Option<Vec<Tok>> {
             }
             if is_known_math_word(&lower) {
                 out.push(Tok::Cmd(lower));
-            } else if word.len() >= 3 && is_prefix_splittable_func(&lower[..lower.len() - 1]) {
+            } else if word.len() >= 3
+                && lower != "sine"
+                && is_prefix_splittable_func(&lower[..lower.len() - 1])
+            {
                 out.push(Tok::Cmd(lower[..lower.len() - 1].to_string()));
                 out.push(Tok::Ident(word[word.len() - 1..].to_string()));
             } else {
@@ -836,6 +839,7 @@ fn eval_expr_with_context(
         dists,
         non_trivial: false,
         depth: 0,
+        in_abs: 0,
     };
     let val = parser.parse_add()?;
     if parser.pos != parser.toks.len() {
@@ -878,6 +882,7 @@ fn parse_distribution_declaration(
         dists,
         non_trivial: false,
         depth: 0,
+        in_abs: 0,
     };
     let dist = p.parse_distribution_spec()?;
     if p.pos != rhs.len() {
@@ -893,6 +898,7 @@ struct Parser<'a> {
     dists: &'a BTreeMap<String, Distribution>,
     non_trivial: bool,
     depth: usize,
+    in_abs: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -904,105 +910,110 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         Some(t)
     }
-    fn enter(&mut self) -> Option<()> {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= 64 {
+            return None;
+        }
         self.depth += 1;
-        (self.depth <= 64).then_some(())
-    }
-    fn leave(&mut self) {
+        let result = f(self);
         self.depth = self.depth.saturating_sub(1);
+        result
     }
 
     fn parse_add(&mut self) -> Option<f64> {
-        self.enter()?;
-        let mut lhs = self.parse_mul()?;
-        while let Some(tok) = self.peek() {
-            match tok {
-                Tok::Plus => {
-                    self.next();
-                    let rhs = self.parse_mul()?;
-                    lhs += rhs;
-                    self.non_trivial = true;
+        self.with_depth(|this| {
+            let mut lhs = this.parse_mul()?;
+            while let Some(tok) = this.peek() {
+                match tok {
+                    Tok::Plus => {
+                        this.next();
+                        let rhs = this.parse_mul()?;
+                        lhs += rhs;
+                        this.non_trivial = true;
+                    }
+                    Tok::Minus => {
+                        this.next();
+                        let rhs = this.parse_mul()?;
+                        lhs -= rhs;
+                        this.non_trivial = true;
+                    }
+                    _ => break,
                 }
-                Tok::Minus => {
-                    self.next();
-                    let rhs = self.parse_mul()?;
-                    lhs -= rhs;
-                    self.non_trivial = true;
-                }
-                _ => break,
             }
-        }
-        self.leave();
-        Some(lhs)
+            Some(lhs)
+        })
     }
 
     fn starts_implicit_mul(&self) -> bool {
-        matches!(
-            self.peek(),
-            Some(Tok::LParen | Tok::LBracket | Tok::Cmd(_) | Tok::Ident(_))
-        )
+        match self.peek() {
+            Some(Tok::LParen | Tok::LBracket | Tok::Cmd(_) | Tok::Ident(_)) => true,
+            Some(Tok::Pipe) => self.in_abs == 0,
+            _ => false,
+        }
     }
 
     fn parse_mul(&mut self) -> Option<f64> {
-        self.enter()?;
-        let mut lhs = self.parse_unary()?;
-        loop {
-            match self.peek() {
-                Some(Tok::Mul) => {
-                    self.next();
-                    let rhs = self.parse_unary()?;
-                    lhs *= rhs;
-                    self.non_trivial = true;
-                }
-                Some(Tok::Div) => {
-                    self.next();
-                    let rhs = self.parse_unary()?;
-                    if rhs == 0.0 {
-                        return None;
+        self.with_depth(|this| {
+            let mut lhs = this.parse_unary()?;
+            loop {
+                match this.peek() {
+                    Some(Tok::Mul) => {
+                        this.next();
+                        let rhs = this.parse_unary()?;
+                        lhs *= rhs;
+                        this.non_trivial = true;
                     }
-                    lhs /= rhs;
-                    self.non_trivial = true;
+                    Some(Tok::Div) => {
+                        this.next();
+                        let rhs = this.parse_unary()?;
+                        if rhs == 0.0 {
+                            return None;
+                        }
+                        lhs /= rhs;
+                        this.non_trivial = true;
+                    }
+                    _ if this.starts_implicit_mul() => {
+                        let rhs = this.parse_unary()?;
+                        lhs *= rhs;
+                        this.non_trivial = true;
+                    }
+                    _ => break,
                 }
-                _ if self.starts_implicit_mul() => {
-                    let rhs = self.parse_unary()?;
-                    lhs *= rhs;
-                    self.non_trivial = true;
-                }
-                _ => break,
             }
-        }
-        self.leave();
-        Some(lhs)
+            Some(lhs)
+        })
     }
 
     fn parse_unary(&mut self) -> Option<f64> {
-        match self.peek() {
+        self.with_depth(|this| match this.peek() {
             Some(Tok::Plus) => {
-                self.next();
-                self.parse_unary()
+                this.next();
+                this.parse_unary()
             }
             Some(Tok::Minus) => {
-                self.next();
-                Some(-self.parse_unary()?)
+                this.next();
+                Some(-this.parse_unary()?)
             }
-            _ => self.parse_power(),
-        }
+            _ => this.parse_power(),
+        })
     }
 
     fn parse_power(&mut self) -> Option<f64> {
-        let mut base = self.parse_postfix()?;
-        if matches!(self.peek(), Some(Tok::Caret)) {
-            self.next();
-            // Handle degree symbol: `30^\circ` or `30^{\circ}`.
-            if self.consume_degree_exponent() {
-                self.non_trivial = true;
-                return Some(base * std::f64::consts::PI / 180.0);
+        self.with_depth(|this| {
+            let mut base = this.parse_postfix()?;
+            if matches!(this.peek(), Some(Tok::Caret)) {
+                this.next();
+                // Handle degree symbol: `30^\circ` or `30^{\circ}`.
+                if this.consume_degree_exponent() {
+                    this.non_trivial = true;
+                    return Some(base * std::f64::consts::PI / 180.0);
+                }
+                let exp = this.parse_latex_group_or_unary()?;
+                base = safe_pow(base, exp)?;
+                this.non_trivial = true;
             }
-            let exp = self.parse_latex_group_or_unary()?;
-            base = safe_pow(base, exp)?;
-            self.non_trivial = true;
-        }
-        Some(base)
+            Some(base)
+        })
     }
 
     fn consume_degree_exponent(&mut self) -> bool {
@@ -1394,8 +1405,12 @@ impl<'a> Parser<'a> {
         Some(op)
     }
 
-    fn skip_optional_conditioning(&mut self) {
+    /// Skip hypothesis/distribution conditioning (e.g. `| H_0`, `| normal`), but reject
+    /// event conditioning containing relational predicates (e.g. `| Z > 0`) so conditional
+    /// probabilities are never silently evaluated as unconditional ones.
+    fn skip_optional_conditioning(&mut self) -> bool {
         if matches!(self.peek(), Some(Tok::Pipe)) {
+            let saved = self.pos;
             self.next();
             let mut depth = 0usize;
             while let Some(tok) = self.peek() {
@@ -1409,12 +1424,17 @@ impl<'a> Parser<'a> {
                         depth = depth.saturating_sub(1);
                         self.next();
                     }
+                    Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge | Tok::Eq => {
+                        self.pos = saved;
+                        return false;
+                    }
                     _ => {
                         self.next();
                     }
                 }
             }
         }
+        true
     }
 
     /// Parse probability queries `P(Z \le 1.96)`, `P(X = 3)`, `P(-1.96 \le Z \le 1.96)`,
@@ -1437,8 +1457,7 @@ impl<'a> Parser<'a> {
                 if let Some(op) = self.take_rel_op()
                     && let Some(val) = self.parse_add()
                 {
-                    self.skip_optional_conditioning();
-                    if matches!(self.peek(), Some(Tok::RParen)) {
+                    if self.skip_optional_conditioning() && matches!(self.peek(), Some(Tok::RParen)) {
                         self.next();
                         self.non_trivial = true;
                         return dist.prob_abs(op, val);
@@ -1454,8 +1473,7 @@ impl<'a> Parser<'a> {
             && let Some(op) = self.take_rel_op()
             && let Some(val) = self.parse_add()
         {
-            self.skip_optional_conditioning();
-            if matches!(self.peek(), Some(Tok::RParen)) {
+            if self.skip_optional_conditioning() && matches!(self.peek(), Some(Tok::RParen)) {
                 self.next();
                 self.non_trivial = true;
                 return dist.prob_single(op, val);
@@ -1471,8 +1489,7 @@ impl<'a> Parser<'a> {
             if let Some(op2) = self.take_rel_op()
                 && let Some(hi) = self.parse_add()
             {
-                self.skip_optional_conditioning();
-                if matches!(self.peek(), Some(Tok::RParen)) {
+                if self.skip_optional_conditioning() && matches!(self.peek(), Some(Tok::RParen)) {
                     self.next();
                     self.non_trivial = true;
                     return match (op1, op2) {
@@ -1488,8 +1505,7 @@ impl<'a> Parser<'a> {
                     };
                 }
             } else {
-                self.skip_optional_conditioning();
-                if matches!(self.peek(), Some(Tok::RParen)) {
+                if self.skip_optional_conditioning() && matches!(self.peek(), Some(Tok::RParen)) {
                     self.next();
                     self.non_trivial = true;
                     let flipped = match op1 {
@@ -1645,7 +1661,10 @@ impl<'a> Parser<'a> {
                 Some(v)
             }
             Tok::Pipe => {
-                let v = self.parse_add()?;
+                self.in_abs += 1;
+                let v = self.parse_add();
+                self.in_abs = self.in_abs.saturating_sub(1);
+                let v = v?;
                 if !matches!(self.next(), Some(Tok::Pipe)) {
                     return None;
                 }
@@ -1710,7 +1729,11 @@ impl<'a> Parser<'a> {
                     None
                 } else if arg < 0.0 {
                     let r_int = root.round();
-                    if (root - r_int).abs() < 1e-9 && (r_int as i64).abs() % 2 == 1 {
+                    if r_int.is_finite()
+                        && r_int.abs() <= (i64::MAX / 2) as f64
+                        && (root - r_int).abs() < 1e-9
+                        && (r_int as i64).unsigned_abs() % 2 == 1
+                    {
                         Some(-(-arg).powf(1.0 / root))
                     } else {
                         None
@@ -2628,6 +2651,12 @@ mod tests {
         assert_eq!(solve("x + 2 - x =").as_deref(), Some("2"));
         assert_eq!(solve("6x / 2 =").as_deref(), Some("3x"));
         assert_eq!(solve("(x + 1)^2 =").as_deref(), Some("x^2+2x+1"));
+        // Implicit multiply before opening abs bar, deep unary nesting, word guard, and huge Poisson k.
+        assert_eq!(solve("2|-3| =").as_deref(), Some("6"));
+        assert_eq!(solve("|-7| + 2 =").as_deref(), Some("9"));
+        assert_eq!(solve("sine ="), None);
+        assert_eq!(solve(&format!("{}1 =", "-".repeat(500))), None);
+        assert_eq!(solve("P(X <= 1e20) ="), None);
     }
 
     #[test]

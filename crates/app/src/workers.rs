@@ -206,9 +206,10 @@ struct Task {
 }
 type JobKey = (Id, Id, u8);
 pub struct Workers {
-    documents: std::sync::OnceLock<mpsc::SyncSender<Task>>,
-    search: std::sync::OnceLock<mpsc::SyncSender<Task>>,
-    pdf_scroll: std::sync::OnceLock<mpsc::SyncSender<Task>>,
+    documents: Mutex<Option<mpsc::SyncSender<Task>>>,
+    search: Mutex<Option<mpsc::SyncSender<Task>>>,
+    pdf_scroll: Mutex<Option<mpsc::SyncSender<Task>>>,
+    handles: Mutex<Vec<thread::JoinHandle<()>>>,
     tx: mpsc::SyncSender<Finished>,
     wakeup: folio_storage::WakeupSignal,
     generations: Mutex<std::collections::HashMap<JobKey, Arc<AtomicU64>>>,
@@ -269,20 +270,34 @@ impl Workers {
     pub fn new() -> Self {
         let (tx, results) = mpsc::sync_channel(8);
         Self {
-            documents: std::sync::OnceLock::new(),
-            search: std::sync::OnceLock::new(),
-            pdf_scroll: std::sync::OnceLock::new(),
+            documents: Mutex::new(None),
+            search: Mutex::new(None),
+            pdf_scroll: Mutex::new(None),
+            handles: Mutex::new(Vec::new()),
             tx,
             wakeup: folio_storage::WakeupSignal::default(),
             generations: Mutex::new(std::collections::HashMap::new()),
             results,
         }
     }
+    fn lane_sender(
+        &self,
+        slot: &Mutex<Option<mpsc::SyncSender<Task>>>,
+        name: &str,
+    ) -> mpsc::SyncSender<Task> {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sender) = guard.as_ref() {
+            return sender.clone();
+        }
+        let sender = self.spawn_lane(name);
+        *guard = Some(sender.clone());
+        sender
+    }
     fn spawn_lane(&self, name: &str) -> mpsc::SyncSender<Task> {
         let (sender, receiver) = mpsc::sync_channel::<Task>(16);
         let tx = self.tx.clone();
         let wakeup = self.wakeup.clone();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 let mut reader: Option<ReaderCache> = None;
@@ -389,19 +404,21 @@ impl Workers {
                 }
             })
             .expect("start offline worker");
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
         sender
     }
     pub fn submit(&self, job: Job) -> Result<(), String> {
         let sender = match &job {
             Job::Search { .. } | Job::Load { .. } | Job::LibraryPreview { .. } => {
-                self.search.get_or_init(|| self.spawn_lane("folio-search"))
+                self.lane_sender(&self.search, "folio-search")
             }
-            Job::PdfPreview { size, .. } if *size <= 960 => self
-                .pdf_scroll
-                .get_or_init(|| self.spawn_lane("folio-pdf-scroll")),
-            _ => self
-                .documents
-                .get_or_init(|| self.spawn_lane("folio-documents")),
+            Job::PdfPreview { size, .. } if *size <= 960 => {
+                self.lane_sender(&self.pdf_scroll, "folio-pdf-scroll")
+            }
+            _ => self.lane_sender(&self.documents, "folio-documents"),
         };
         let key = match &job {
             Job::Search { .. } => Some((Id::nil(), Id::nil(), 1)),
@@ -441,6 +458,20 @@ impl Drop for Workers {
         if let Ok(map) = self.generations.lock() {
             for token in map.values() {
                 token.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        // Close all job channels first so worker threads exit their receive loops,
+        // then join them before releasing the controller's DataDirLock.
+        for slot in [&self.documents, &self.search, &self.pdf_scroll] {
+            if let Ok(mut guard) = slot.lock() {
+                guard.take();
+            }
+        }
+        // Drain results so no worker blocks in `tx.send(...)` during shutdown.
+        while self.results.try_recv().is_ok() {}
+        if let Ok(mut handles) = self.handles.lock() {
+            for handle in handles.drain(..) {
+                let _ = handle.join();
             }
         }
     }
@@ -639,6 +670,24 @@ fn process(job: Job, reader: &mut Option<ReaderCache>) -> Result<Finished, Strin
                 position,
                 select,
             } => {
+                struct ClipboardCleanup(Option<PathBuf>);
+                impl Drop for ClipboardCleanup {
+                    fn drop(&mut self) {
+                        if let Some(path) = self.0.take() {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                }
+                let _cleanup = ClipboardCleanup(
+                    (assets
+                        .parent()
+                        .is_some_and(|root| path.parent() == Some(&root.join("jobs")))
+                        && path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|name| name.starts_with("clipboard-")))
+                    .then(|| path.clone()),
+                );
                 let reader = image::ImageReader::open(&path)?.with_guessed_format()?;
                 let size = reader.into_dimensions()?;
                 if size.0 as u64 * size.1 as u64 > 32_000_000 {
@@ -653,18 +702,7 @@ fn process(job: Job, reader: &mut Option<ReaderCache>) -> Result<Finished, Strin
                     return Err("Supported images: PNG, JPEG, WebP".into());
                 }
                 let id = Id::new_v4();
-                let copied = folio_platform::copy_asset(&path, &assets, &id.to_string(), &ext);
-                if assets
-                    .parent()
-                    .is_some_and(|root| path.parent() == Some(&root.join("jobs")))
-                    && path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|name| name.starts_with("clipboard-"))
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
-                let target = copied?;
+                let target = folio_platform::copy_asset(&path, &assets, &id.to_string(), &ext)?;
                 let placed = placed_image_size(size.0, size.1);
                 Finished::Image {
                     note,

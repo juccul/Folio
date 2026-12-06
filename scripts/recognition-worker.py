@@ -14,6 +14,10 @@ import re
 import socket
 import sys
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, 'reconfigure'):
+        _stream.reconfigure(encoding='utf-8')
+
 os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                   HF_HUB_DISABLE_TELEMETRY="1", TOKENIZERS_PARALLELISM="false")
 _socket = socket.socket
@@ -95,7 +99,7 @@ def strip_math_wrappers(text):
 class Recognizer:
     def __init__(self, config_path):
         self.root = config_path.parent
-        self.config = json.loads(config_path.read_text())
+        self.config = json.loads(config_path.read_text(encoding='utf-8'))
         import torch
         self.torch = torch
         torch.set_num_threads(max(1, min(8, int(self.config.get('threads', 4)))))

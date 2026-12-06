@@ -88,10 +88,10 @@ fn ink_svg(svg: &str, palette: theme::CanvasTheme) -> String {
                 match *part {
                     "black" | "currentColor" => Some(0),
                     "white" => Some(0xffffff),
-                    p if p.starts_with('#') && p.len() == 7 => {
+                    p if p.starts_with('#') && p.len() == 7 && p.is_ascii() => {
                         u32::from_str_radix(&p[1..], 16).ok()
                     }
-                    p if p.starts_with('#') && p.len() == 4 => u32::from_str_radix(
+                    p if p.starts_with('#') && p.len() == 4 && p.is_ascii() => u32::from_str_radix(
                         &format!("{0}{0}{1}{1}{2}{2}", &p[1..2], &p[2..3], &p[3..4]),
                         16,
                     )
@@ -330,10 +330,11 @@ mod tests {
         assert_eq!(page.properties.color, Some(Color::from_rgb(0xffffff)));
         assert_eq!(original.properties.color, Some(Color::from_rgb(0)));
         let adjusted = ink_svg(
-            r##"<svg><path fill="#000000"/><path fill='#ffffff'/></svg>"##,
+            r##"<svg><path fill="#000000"/><path fill='#ffffff'/><path fill="#éa"/></svg>"##,
             theme.canvas_for_page(&original.properties),
         );
         assert!(!adjusted.contains("fill=\"#000000\""));
         assert!(adjusted.contains("fill='#ffffff'"));
+        assert!(adjusted.contains("fill=\"#éa\""));
     }
 }

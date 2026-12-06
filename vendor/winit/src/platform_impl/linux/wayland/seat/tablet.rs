@@ -201,7 +201,14 @@ impl WinitState {
             }
             if t.leaving {
                 window.tablet_cursor_left(&t.serial);
-                *t = ToolState { seat: t.seat.take(), eraser: t.eraser, shape: t.shape.take(), ..ToolState::default() };
+                *t = ToolState {
+                    seat: t.seat.take(),
+                    eraser: t.eraser,
+                    has_pressure: t.has_pressure,
+                    has_tilt: t.has_tilt,
+                    shape: t.shape.take(),
+                    ..ToolState::default()
+                };
             }
             return;
         }
@@ -402,6 +409,16 @@ impl Dispatch<ZwpTabletToolV2, ()> for WinitState {
                             eraser: t.eraser,
                             time: 0,
                         }));
+                        if t.down {
+                            state.events_sink.push_window_event(
+                                WindowEvent::MouseInput {
+                                    device_id,
+                                    state: ElementState::Released,
+                                    button: MouseButton::Left,
+                                },
+                                window_id,
+                            );
+                        }
                         state
                             .events_sink
                             .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);

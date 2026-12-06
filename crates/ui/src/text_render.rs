@@ -93,18 +93,37 @@ impl Layout {
 /// A single line of interface text (a label on the canvas) at `origin`, its
 /// baseline `size` below, in window points.
 pub fn paint_label(label: &str, origin: Point<Pixels>, size: f32, color: u32, window: &mut Window) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static LABEL_TREES: RefCell<HashMap<(String, u32, u32), Arc<usvg::Tree>>> =
+            RefCell::new(HashMap::new());
+    }
     let Some(raster) = window.raster.as_mut() else {
         return;
     };
-    let svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\" overflow=\"visible\"><text x=\"0\" y=\"{size}\" font-size=\"{size}\" fill=\"#{color:06x}\">{}</text></svg>",
-        folio_export::escape(label)
-    );
-    if let Ok(tree) = usvg::Tree::from_str(&svg, &folio_export::system_svg_options()) {
+    let key = (label.to_owned(), size.to_bits(), color);
+    let tree = LABEL_TREES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(tree) = cache.get(&key) {
+            return Some(tree.clone());
+        }
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\" overflow=\"visible\"><text x=\"0\" y=\"{size}\" font-size=\"{size}\" fill=\"#{color:06x}\">{}</text></svg>",
+            folio_export::escape(label)
+        );
+        let tree = Arc::new(usvg::Tree::from_str(&svg, &folio_export::system_svg_options()).ok()?);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, tree.clone());
+        Some(tree)
+    });
+    if let Some(tree) = tree {
         raster.render_svg(
-            Arc::new(tree),
+            tree,
             sk::Transform::from_translate(origin.x.0, origin.y.0),
-            false,
+            true,
         );
     }
 }

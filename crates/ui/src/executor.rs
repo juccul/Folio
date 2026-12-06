@@ -152,7 +152,50 @@ impl AsyncApp {
     }
 }
 
-/// Runs futures on threads of their own.
+/// Bounded worker pool shared by UI background tasks (thumbnails, ink layers, rasters).
+struct TaskPool {
+    queue: Arc<(Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>, std::sync::Condvar)>,
+}
+impl TaskPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<TaskPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue: Arc<(
+                Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
+                std::sync::Condvar,
+            )> = Arc::new((Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new()));
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 6))
+                .unwrap_or(4);
+            for idx in 0..threads {
+                let q = queue.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("folio-ui-pool-{idx}"))
+                    .spawn(move || loop {
+                        let task = {
+                            let (lock, cvar) = &*q;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.is_empty() {
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            guard.pop_front()
+                        };
+                        if let Some(task) = task {
+                            task();
+                        }
+                    });
+            }
+            Self { queue }
+        })
+    }
+    fn push(&self, task: Box<dyn FnOnce() + Send>) {
+        let (lock, cvar) = &*self.queue;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(task);
+        cvar.notify_one();
+    }
+}
+
+/// Runs futures on a shared background worker pool.
 #[derive(Clone, Copy)]
 pub struct BackgroundExecutor;
 impl BackgroundExecutor {
@@ -162,18 +205,13 @@ impl BackgroundExecutor {
     ) -> BackgroundTask<T> {
         let slot = Arc::new(Mutex::new(None));
         let result = slot.clone();
-        let spawned = std::thread::Builder::new()
-            .name("folio-ui-task".into())
-            .spawn(move || {
-                let value = futures::executor::block_on(future);
-                if let Ok(mut slot) = result.lock() {
-                    *slot = Some(value);
-                }
-                wake_window();
-            });
-        if spawned.is_err() {
-            eprintln!("Folio could not start a background task");
-        }
+        TaskPool::global().push(Box::new(move || {
+            let value = futures::executor::block_on(future);
+            if let Ok(mut slot) = result.lock() {
+                *slot = Some(value);
+            }
+            wake_window();
+        }));
         BackgroundTask(slot)
     }
     /// Completes once `duration` has passed.

@@ -284,8 +284,13 @@ impl NotesView {
         )
     }
     pub(super) fn text_formatting_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let text = self.controller.session().selection.iter().find_map(|id| {
-            match self.controller.page().objects.get(id)?.as_ref() {
+        let page = self.controller.page();
+        let selection = &self.controller.session().selection;
+        let text = page.order.iter().find_map(|id| {
+            if !selection.contains(id) {
+                return None;
+            }
+            match page.objects.get(id)?.as_ref() {
                 Object::Text(t) => Some(t.clone()),
                 _ => None,
             }
@@ -532,6 +537,7 @@ impl NotesView {
             ))
             .child(divider());
 
+        let canvas_theme = theme.canvas_for_page(&self.controller.page().properties);
         // Text color: the current color as a ringed swatch.
         let swatch = div()
             .size(rems(1.))
@@ -539,7 +545,7 @@ impl NotesView {
             .rounded_full()
             .border(px(1.5))
             .border_color(rgba((theme.ink << 8) | 0x80))
-            .bg(rgb(theme.canvas.ink(text.color.rgb())));
+            .bg(rgb(canvas_theme.ink(text.color.rgb())));
         row = row.child(
             self.control(
                 "text-color",

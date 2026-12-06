@@ -174,6 +174,18 @@ impl NotesView {
             return;
         };
         if let Some(inputs) = &mut self.math_inputs {
+            let theme = Theme::new(&self.controller.settings);
+            for field in [
+                &inputs.expression,
+                &inputs.variable,
+                &inputs.next_line,
+                &inputs.range,
+                &inputs.result_latex,
+            ] {
+                if field.read(cx).theme != theme {
+                    field.update(cx, |field, _| field.theme = theme);
+                }
+            }
             let source = session
                 .report
                 .as_ref()
@@ -265,14 +277,14 @@ impl NotesView {
                 inputs.result_observed = content.clone();
                 changed
             });
-            let field = entity.read(cx);
             let min_lines = if this.math_inputs.as_ref().is_some_and(|i| i.latex_open) {
                 3
             } else {
                 1
             };
-            let height = (field.content().lines().count().clamp(min_lines, 6) * 26) as f32;
-            if field.height != Some(height) {
+            let height = (content.lines().count().clamp(min_lines, 6) * 26) as f32;
+            let needs_height = entity.read(cx).height != Some(height);
+            if needs_height {
                 entity.update(cx, |field, cx| {
                     field.height = Some(height);
                     cx.notify();
@@ -367,7 +379,7 @@ impl NotesView {
             subscriptions
                 .push(cx.subscribe(entity, |_, _, _: &FieldBoundsChanged, cx| cx.notify()));
         }
-        let scroll = ScrollHandle::new();
+        let scroll = ScrollHandle::keyed("math-panel-scroll");
         let guide_anchor = ScrollAnchor::for_handle(scroll.clone());
         self.math_inputs = Some(Inputs {
             expression,
@@ -493,6 +505,9 @@ impl NotesView {
             session.report = None;
             session.error = None;
             session.request.method.clear();
+            if mode == Mode::Graph {
+                session.request.operation = "graph".into();
+            }
         }
         if let Some(inputs) = &mut self.math_inputs {
             inputs.mode = mode;
@@ -880,12 +895,14 @@ impl NotesView {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let scale = (f32::from(bounds.size.width) / formula.width)
-                    .min(f32::from(bounds.size.height) / formula.height);
+                let fw = formula.width.max(1.);
+                let fh = formula.height.max(1.);
+                let scale = (f32::from(bounds.size.width) / fw)
+                    .min(f32::from(bounds.size.height) / fh);
                 let x = f32::from(bounds.origin.x)
-                    + (f32::from(bounds.size.width) - formula.width * scale) / 2.;
+                    + (f32::from(bounds.size.width) - fw * scale) / 2.;
                 let y = f32::from(bounds.origin.y)
-                    + (f32::from(bounds.size.height) - formula.height * scale) / 2.;
+                    + (f32::from(bounds.size.height) - fh * scale) / 2.;
                 for path in paths.iter() {
                     window.paint_path(
                         path.clone().transformed([scale, 0., 0., scale, x, y]),
@@ -1181,17 +1198,13 @@ impl NotesView {
                         current == method,
                         cx,
                         move |this, window, cx| {
-                            if let Some(session) = &mut this.controller.math_session {
+                            let operation = if let Some(session) = &mut this.controller.math_session
+                            {
                                 session.request.method = method.clone();
-                            }
-                            let operation = this
-                                .controller
-                                .math_session
-                                .as_ref()
-                                .unwrap()
-                                .request
-                                .operation
-                                .clone();
+                                session.request.operation.clone()
+                            } else {
+                                return;
+                            };
                             this.run_math(&operation, window, cx);
                         },
                     ));
@@ -1586,7 +1599,7 @@ impl NotesView {
         let viewport_width = f32::from(window.viewport_size().width);
         let width = (viewport_width * 0.34)
             .clamp(340., 440.)
-            .max(320. * self.controller.settings.ui_scale)
+            .max(320.)
             .min(viewport_width * 0.5);
         let mut panel = div()
             .id("math-solver-panel")

@@ -276,6 +276,9 @@ impl Controller {
         self.busy == 0
             && self.saved >= self.queued
             && self.dirty_notes.is_empty()
+            && self.pending_imports.is_empty()
+            && self.pending_pdf_password.is_none()
+            && self.sessions.values().all(|s| !s.history_needs_save)
             && self.interaction.is_none()
             && self.settings.autosave
     }
@@ -283,6 +286,12 @@ impl Controller {
         if !self.can_cleanup_assets() {
             self.error =
                 Some("Wait for saved changes and background work before asset maintenance".into());
+            return;
+        }
+        // Flush async preferences/settings writes (e.g. newly saved templates) to SQLite
+        // before scanning for unreferenced assets.
+        if let Err(error) = self.persistence.flush() {
+            self.error = Some(error);
             return;
         }
         self.submit(Job::Cleanup {

@@ -391,9 +391,10 @@ def parse_calculus(source, operation, variable):
     if source.startswith('\\int'):
         operation = 'integrate'
         source = source[4:].strip()
-        match = re.match(r'_\{([^{}]+)\}\^\{([^{}]+)\}', source)
+        match = re.match(r'_(?:\{([^{}]+)\}|([A-Za-z0-9]))\^(?:\{([^{}]+)\}|([A-Za-z0-9]))', source)
         if match:
-            bounds=match.groups(); source=source[match.end():].strip()
+            bounds = (match.group(1) or match.group(2), match.group(3) or match.group(4))
+            source = source[match.end():].strip()
         match = re.search(r'(?:\\,|\s)*d\s*([A-Za-z])\s*$',source)
         if not match:
             raise MathInputError('End the integral with its differential, for example dx.')
@@ -564,12 +565,16 @@ def solve(request):
         source=degree.sub('',source)
     compiler=Compiler(domain,angle)
     if operation=='assign':
-        assignment=parse(source,request.get('variables',{}))
+        cleaned = source.strip()
+        for left, right in [('\\[', '\\]'), ('\\(', '\\)'), ('$$', '$$'), ('$', '$')]:
+            if cleaned.startswith(left) and cleaned.endswith(right) and len(cleaned) > len(left) + len(right):
+                cleaned = cleaned[len(left):-len(right)].strip()
+        assignment=parse(cleaned,request.get('variables',{}))
         if assignment.kind!='relation' or assignment.value not in ('=',':=') or assignment.children[0].kind!='symbol':
             raise MathInputError('Define a variable with name := expression, for example a := 5.')
         name=assignment.children[0].value
-        separator=':=' if ':=' in source else '='
-        value=source.split(separator,1)[1].strip()
+        separator=':=' if ':=' in cleaned else '='
+        value=cleaned.split(separator,1)[1].strip()
         values=dict(request.get('variables',{}));values[name]=value
         bindings=build_bindings(values,compiler)
         result=bindings[name]
@@ -691,7 +696,7 @@ def solve(request):
             report['answer_latex']=latex(unknowns)+' = '+latex(next(iter(answer)))
         else:
             report['answer_latex']=latex(unknowns)+r' \in '+latex(answer)
-    if not answer.free_symbols and not isinstance(answer,(s.Set,Relational,s.Integer)):
+    if not answer.free_symbols and not isinstance(answer,(s.Set,Relational,s.Integer)) and hasattr(answer, 'evalf'):
         approximate=str(answer.evalf(12))
         approximate=re.sub(r'(\.\d*?[1-9])0+(?=[eE]|$|\s|\*)',r'\1',approximate)
         report['approximate']=re.sub(r'\.0+(?=[eE]|$|\s|\*)','',approximate)
@@ -710,11 +715,18 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--config',type=Path,required=True)
     args=parser.parse_args()
-    config=json.loads(args.config.read_text())
+    config=json.loads(args.config.read_text(encoding='utf-8'))
     seconds=max(1,min(20,int(config.get('timeout_seconds',8))))
     # This service is launched independently of Torch; bound process memory too.
     if resource is not None:
-        resource.setrlimit(resource.RLIMIT_AS,(768*1024*1024,768*1024*1024))
+        _, hard = resource.getrlimit(resource.RLIMIT_AS)
+        limit = 768 * 1024 * 1024
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+        except (ValueError, OSError):
+            pass
     if sys.platform=='linux':
         import ctypes
         parent=os.getppid();ctypes.CDLL(None).prctl(1,signal.SIGTERM,0,0,0)

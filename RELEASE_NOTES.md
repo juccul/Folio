@@ -1,3 +1,16 @@
+# Folio 0.3.0
+
+Both Linux and Windows move to 0.3.0 together, with a comprehensive bug-fixing and performance pass across the interface, ink engine, storage, export, recognition, and updaters.
+
+- **Faster editing, scrolling, and large documents**: up to 4× faster bulk object replacement and undo, 1.75× faster stroke-segment cutting, faster 10k-stroke document loading and indexing, virtualized Pages sidebar and Font picker (eliminating thumbnail thrashing on 24+ page documents), bounded background task pool, LRU image caching, and layout listeners that avoid rebuilding the view while scrolling.
+- **UI scaling, rendering, and stability**: fixed systemic UI-scale double-scaling across menus, popovers, sidebars, tool wheel, and dialogs; fixed a panic when editing multi-line LaTeX results in the Math panel and UTF-8 slicing in Export preview recoloring; fixed run-slot reuse when canvas layers reorder, SVG clip masking, middle-click tab closing, `ScrollHandle::set_offset`, inline text font families, and graceful flush on Windows logoff/shutdown.
+- **Windows & Linux platform and updater reliability**: fixed Windows updater working-directory self-locks and transient antivirus rename races, bounded Windows single-instance named-pipe activation to prevent hangs, fixed Flatpak D-Bus EOF spin, fixed Windows SVG/PDF default font fallback (`Segoe UI`, `Arial`, `Times New Roman`, `Consolas`), supported Windows CRLF clipboard object paste and reserved filename checks, and fixed Windows/Wayland/X11 tablet cancellation and timestamp wrap bugs.
+- **Storage, export, recognition, and Auto Math**: fixed cross-page move undo and undo-of-trash search re-indexing, eliminated N+1 SQL snapshot queries, preserved lazy PDF previews on notebook export/import, hardened `.frec` tensor bounds validation and SIMD attention kernels, and fixed Auto Math / SymPy parser edge cases (`2|-3|=`, leading-dot decimals, unbraced integral bounds, and huge Poisson inputs).
+
+Windows x64 setup EXE and portable ZIP, Linux x86_64 Flatpak (signed remote and bundle), Linux desktop archive, signed `folio-update.json`, checksums and complete corresponding source.
+
+Database schema remains 6 and document format remains 4. See [UPDATES.md](UPDATES.md) for installation and recovery.
+
 # Folio 0.2.9
 
 Both Linux and Windows move to 0.2.9 together, with anchored canvas zooming, more reliable auto-math and cursive recognition, and document-picker fixes.

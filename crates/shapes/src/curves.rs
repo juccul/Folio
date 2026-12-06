@@ -71,7 +71,13 @@ pub(crate) fn fit(points: &[Point]) -> Option<Fit> {
         && error < 0.085
         && let Some((start, turn)) = sweep(points, center, radius, radius)
     {
-        let bounds = Rect::from_points(points.iter().copied());
+        // Measure aspect along principal axes so 45°-tilted ellipses aren't mistaken for circles.
+        let axis = geometry::axis(points);
+        let bounds = Rect::from_points(
+            points
+                .iter()
+                .map(|p| Point::new(p.x * axis.x + p.y * axis.y, -p.x * axis.y + p.y * axis.x)),
+        );
         let aspect = bounds.width() / bounds.height().max(1e-8);
         let closed = (0.80..=1.25).contains(&(turn.abs() / TAU));
         if closed && (0.78..=1.28).contains(&aspect) {

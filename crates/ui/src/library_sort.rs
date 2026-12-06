@@ -59,7 +59,13 @@ impl NotesView {
                     .into_any_element(),
                 self.sort_open,
                 cx,
-                |this, _, _| this.sort_open = !this.sort_open,
+                |this, _, _| {
+                    let open = !this.sort_open;
+                    if open {
+                        this.dismiss_popovers();
+                    }
+                    this.sort_open = open;
+                },
             )
             .text_sm(),
         );

@@ -78,14 +78,24 @@ impl ForceAngle {
     /// The pen's altitude above the surface (radians, π/2 upright) and the azimuth of its
     /// lean (radians clockwise from the positive x axis), from tilt in degrees.
     pub fn altitude_azimuth(tilt_x: f32, tilt_y: f32) -> (f32, f32) {
-        let (tx, ty) = (tilt_x.to_radians().tan(), tilt_y.to_radians().tan());
+        if !tilt_x.is_finite() || !tilt_y.is_finite() {
+            return (std::f32::consts::FRAC_PI_2, 0.);
+        }
+        let (dx, dy) = ((tilt_x as f64).clamp(-90., 90.), (tilt_y as f64).clamp(-90., 90.));
+        if dx.abs() >= 90. || dy.abs() >= 90. {
+            return (
+                0.,
+                dy.atan2(dx).rem_euclid(std::f64::consts::TAU) as f32,
+            );
+        }
+        let (tx, ty) = (dx.to_radians().tan(), dy.to_radians().tan());
         let lean = tx.hypot(ty);
         if lean == 0. {
             return (std::f32::consts::FRAC_PI_2, 0.);
         }
         (
-            lean.recip().atan(),
-            ty.atan2(tx).rem_euclid(std::f32::consts::TAU),
+            lean.recip().atan() as f32,
+            ty.atan2(tx).rem_euclid(std::f64::consts::TAU) as f32,
         )
     }
 }
@@ -128,14 +138,20 @@ impl PadInput {
 
     /// A ring turned by `degrees` (clockwise positive) zooms in.
     pub fn ring(&self, degrees: f32) -> Option<PadAction> {
-        (degrees.is_finite() && degrees != 0.)
-            .then(|| PadAction::Zoom((degrees * self.ring_zoom).exp()))
+        if !degrees.is_finite() || degrees == 0. || !self.ring_zoom.is_finite() {
+            return None;
+        }
+        let factor = (degrees * self.ring_zoom).exp();
+        (factor.is_finite() && factor > 0.).then_some(PadAction::Zoom(factor))
     }
 
     /// A strip moved by `fraction` of its length scrolls.
     pub fn strip(&self, fraction: f32) -> Option<PadAction> {
-        (fraction.is_finite() && fraction != 0.)
-            .then(|| PadAction::Scroll(fraction * self.strip_scroll))
+        if !fraction.is_finite() || fraction == 0. || !self.strip_scroll.is_finite() {
+            return None;
+        }
+        let delta = fraction * self.strip_scroll;
+        delta.is_finite().then_some(PadAction::Scroll(delta))
     }
 }
 
@@ -201,6 +217,13 @@ mod tests {
         let (altitude, azimuth) = ForceAngle::altitude_azimuth(0., 45.);
         assert!((altitude - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
         assert!((azimuth - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        // ±90° tilt must stay at altitude ~0 with the right azimuth (no tan flip) and tolerate NaN.
+        let (alt90, az90) = ForceAngle::altitude_azimuth(90., 0.);
+        assert!(alt90.is_finite() && alt90 < 0.02 && az90.abs() < 1e-3);
+        let (alt_neg90, az_neg90) = ForceAngle::altitude_azimuth(-90., 0.);
+        assert!(alt_neg90.is_finite() && alt_neg90 < 0.02 && (az_neg90.abs() - std::f32::consts::PI).abs() < 1e-3);
+        let (alt_nan, az_nan) = ForceAngle::altitude_azimuth(f32::NAN, 10.);
+        assert!(alt_nan.is_finite() && az_nan.is_finite());
     }
 
     #[test]
@@ -223,6 +246,9 @@ mod tests {
         };
         assert!(zoom < 1.);
         assert_eq!(pad.ring(0.), None);
+        assert_eq!(pad.ring(f32::NAN), None);
+        assert_eq!(pad.ring(1e9), None);
         assert_eq!(pad.strip(0.25), Some(PadAction::Scroll(200.)));
+        assert_eq!(pad.strip(f32::NAN), None);
     }
 }

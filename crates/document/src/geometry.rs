@@ -148,19 +148,19 @@ impl Transform {
         if det.abs() < 1e-6 {
             return None;
         }
-        let r = Self {
-            a: (self.d as f64 / det) as f32,
-            b: (-self.b as f64 / det) as f32,
-            c: (-self.c as f64 / det) as f32,
-            d: (self.a as f64 / det) as f32,
-            tx: 0.,
-            ty: 0.,
-        };
-        let p = r.apply(Point::new(-self.tx, -self.ty));
+        let a = self.d as f64 / det;
+        let b = -self.b as f64 / det;
+        let c = -self.c as f64 / det;
+        let d = self.a as f64 / det;
+        let tx = -(a * self.tx as f64 + c * self.ty as f64);
+        let ty = -(b * self.tx as f64 + d * self.ty as f64);
         let inverse = Self {
-            tx: p.x,
-            ty: p.y,
-            ..r
+            a: a as f32,
+            b: b as f32,
+            c: c as f32,
+            d: d as f32,
+            tx: tx as f32,
+            ty: ty as f32,
         };
         [
             inverse.a, inverse.b, inverse.c, inverse.d, inverse.tx, inverse.ty,
@@ -170,6 +170,8 @@ impl Transform {
         .then_some(inverse)
     }
     pub fn scale(self) -> f32 {
-        (self.a * self.d - self.b * self.c).abs().sqrt()
+        (self.a as f64 * self.d as f64 - self.b as f64 * self.c as f64)
+            .abs()
+            .sqrt() as f32
     }
 }

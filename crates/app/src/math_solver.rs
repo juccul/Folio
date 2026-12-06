@@ -312,10 +312,11 @@ fn exchange(
     client: &mut ProcessClient,
     request: &MathRequest,
 ) -> Result<serde_json::Value, String> {
-    serde_json::to_writer(&mut client.input, request).map_err(|e| e.to_string())?;
+    let mut payload = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
     client
         .input
-        .write_all(b"\n")
+        .write_all(&payload)
         .and_then(|_| client.input.flush())
         .map_err(|e| e.to_string())?;
     let line = client
@@ -452,6 +453,9 @@ impl Service {
                             return Err("Math solving cancelled".into());
                         }
                         let value = exchange(c, &task.request)?;
+                        // Python worker is now idle; release in_flight before pure-Rust SVG typesetting
+                        // so a cancellation during typesetting preserves the warm SymPy process.
+                        worker_in_flight.store(false, Ordering::SeqCst);
                         restart = false;
                         if let Some(error) = value.get("error").and_then(|e| e.as_str()) {
                             return Err(error.to_string());
@@ -742,6 +746,9 @@ impl Controller {
         self.math_live_pending.clear();
         self.math_after_ocr = false;
         self.math_live_ocr = None;
+        if self.equation_live_wait.take().is_some() {
+            self.equation_pending = false;
+        }
         if let Some(session) = &mut self.math_session {
             session.pending = false;
         }
@@ -1287,9 +1294,20 @@ impl Controller {
                     ink_version,
                 } => {
                     self.math_live_pending.remove(&before.id());
+                    let completed_id = before.id();
+                    let matched_wait = self
+                        .equation_live_wait
+                        .as_ref()
+                        .is_some_and(|(id, expression)| {
+                            *id == completed_id && expression == &completion.request.expression
+                        });
                     if render_generation
                         .is_some_and(|generation| generation != self.equation_generation)
                     {
+                        if matched_wait {
+                            self.equation_pending = false;
+                            self.equation_live_wait = None;
+                        }
                         continue;
                     }
                     let current = self
@@ -1305,15 +1323,27 @@ impl Controller {
                             .iter()
                             .any(|o| self.page().objects.get(&o.id()) != Some(o))
                     {
+                        if matched_wait {
+                            self.equation_pending = false;
+                            self.equation_live_wait = None;
+                        }
                         continue;
                     }
                     if self.math_variables().ok().as_ref() != Some(&completion.request.variables) {
+                        if matched_wait {
+                            self.equation_pending = false;
+                            self.equation_live_wait = None;
+                        }
                         continue;
                     }
                     if let Some(region) = link.ink_region
                         && ink_version.as_deref()
                             != Some(ink_signature(&self.math_region_sources(region)).as_str())
                     {
+                        if matched_wait {
+                            self.equation_pending = false;
+                            self.equation_live_wait = None;
+                        }
                         continue;
                     }
                     if link.sources.len() == 1
@@ -1325,17 +1355,14 @@ impl Controller {
                             _ => None,
                         };
                         if text.is_some_and(|text| text != completion.request.expression) {
+                            if matched_wait {
+                                self.equation_pending = false;
+                                self.equation_live_wait = None;
+                            }
                             continue;
                         }
                     }
-                    let completed_id = before.id();
-                    if self
-                        .equation_live_wait
-                        .as_ref()
-                        .is_some_and(|(id, expression)| {
-                            *id == completed_id && expression == &completion.request.expression
-                        })
-                    {
+                    if matched_wait {
                         self.equation_pending = false;
                         self.equation_result =
                             Some(completion.result.as_ref().map(|_| ()).map_err(Clone::clone));

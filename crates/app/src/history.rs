@@ -173,6 +173,7 @@ impl Controller {
             s.page = index;
         }
         s.refresh_command(&cmd);
+        let selection_empty = s.selection.is_empty();
         let delta = autosave.then(|| {
             let mut delta = Delta::command_with_text(&s.document, &cmd, |page| {
                 s.search_text_for(page).to_string()
@@ -180,6 +181,9 @@ impl Controller {
             delta.journal.push(event);
             delta
         });
+        if selection_empty {
+            self.end_temporary_selection();
+        }
         self.invalidate_previews(self.active, &cmd);
         self.math_ink_edited(&cmd);
         self.refresh_metadata(self.active);
@@ -275,6 +279,7 @@ impl Controller {
         self.store_settings();
     }
     pub fn retry_save(&mut self) {
+        self.dirty_notes.retain(|id| self.sessions.contains_key(id));
         let notes = self.dirty_notes.iter().copied().collect::<Vec<_>>();
         for note in notes {
             if let Some(session) = self.sessions.get(&note) {
@@ -303,7 +308,9 @@ impl Controller {
                     }
                 }
                 Err(e) => {
-                    if let Some(note) = note {
+                    if let Some(note) = note
+                        && self.sessions.contains_key(&note)
+                    {
                         self.dirty_notes.insert(note);
                     }
                     self.status = "Changes are not saved".into();
@@ -321,6 +328,7 @@ impl Controller {
             && self.interaction.is_none()
         {
             self.last_retry = Instant::now();
+            self.dirty_notes.retain(|id| self.sessions.contains_key(id));
             let notes = self.dirty_notes.iter().copied().collect::<Vec<_>>();
             for note in notes {
                 if let Some(s) = self.sessions.get(&note) {

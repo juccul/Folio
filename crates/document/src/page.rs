@@ -139,6 +139,7 @@ impl Page {
             .collect();
         page.order = self.order.iter().map(|id| ids[id]).collect();
         for entry in &mut page.ink_text {
+            entry.sources.retain(|source| ids.contains_key(source));
             for source in &mut entry.sources {
                 *source = ids[source];
             }

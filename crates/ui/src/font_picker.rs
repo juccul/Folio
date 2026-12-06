@@ -22,6 +22,7 @@ pub(super) struct FontMenu {
     /// The highlighted row, moved by the arrow keys.
     cursor: usize,
     query: String,
+    cached_rows: Option<(String, Id, u64, Rc<Vec<Row>>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -89,15 +90,31 @@ impl NotesView {
     /// The menu's rows for its query. Without one: the default, fonts in
     /// this document, then all installed fonts. With one: every family
     /// containing all of its words, names starting with it first.
-    fn font_rows(&mut self, cx: &App) -> Vec<Row> {
+    fn font_rows(&mut self, cx: &App) -> Rc<Vec<Row>> {
         let query = self
             .font_menu
             .as_ref()
             .map(|menu| menu.query.clone())
             .unwrap_or_default();
+        let active = self.controller.active;
+        let doc_rev: u64 = self
+            .controller
+            .session()
+            .document
+            .pages
+            .iter()
+            .fold(0u64, |acc, p| acc.wrapping_mul(31).wrapping_add(p.revision));
+        if let Some(cached) = self
+            .font_menu
+            .as_ref()
+            .and_then(|menu| menu.cached_rows.as_ref())
+            .filter(|(q, id, rev, _)| *q == query && *id == active && *rev == doc_rev)
+        {
+            return cached.3.clone();
+        }
         let installed = self.installed_fonts(cx);
         let document = self.document_fonts();
-        if query.is_empty() {
+        let rows = if query.is_empty() {
             let mut rows = vec![Row::Font(DEFAULT_FAMILY.into())];
             if !document.is_empty() {
                 rows.push(Row::Heading("In this document"));
@@ -105,32 +122,38 @@ impl NotesView {
             }
             rows.push(Row::Heading("All fonts"));
             rows.extend(installed.iter().cloned().map(Row::Font));
-            return rows;
-        }
-        let words = query.split_whitespace().collect::<Vec<_>>();
-        let mut candidates = vec![SharedString::from(DEFAULT_FAMILY)];
-        // Fonts from another computer are matched too.
-        candidates.extend(
-            document
+            rows
+        } else {
+            let words = query.split_whitespace().collect::<Vec<_>>();
+            let mut candidates = vec![SharedString::from(DEFAULT_FAMILY)];
+            // Fonts from another computer are matched too.
+            candidates.extend(
+                document
+                    .into_iter()
+                    .filter(|font| !installed.contains(font)),
+            );
+            candidates.extend(installed.iter().cloned());
+            let mut matches = candidates
                 .into_iter()
-                .filter(|font| !installed.contains(font)),
-        );
-        candidates.extend(installed.iter().cloned());
-        let mut matches = candidates
-            .into_iter()
-            .filter_map(|name| {
-                let lower = name.to_lowercase();
-                words
-                    .iter()
-                    .all(|w| lower.contains(w))
-                    .then(|| (!lower.starts_with(&query), name))
-            })
-            .collect::<Vec<_>>();
-        matches.sort_by_key(|(rank, _)| *rank);
-        matches
-            .into_iter()
-            .map(|(_, name)| Row::Font(name))
-            .collect()
+                .filter_map(|name| {
+                    let lower = name.to_lowercase();
+                    words
+                        .iter()
+                        .all(|w| lower.contains(w))
+                        .then(|| (!lower.starts_with(&query), name))
+                })
+                .collect::<Vec<_>>();
+            matches.sort_by_key(|(rank, _)| *rank);
+            matches
+                .into_iter()
+                .map(|(_, name)| Row::Font(name))
+                .collect()
+        };
+        let rows = Rc::new(rows);
+        if let Some(menu) = &mut self.font_menu {
+            menu.cached_rows = Some((query, active, doc_rev, rows.clone()));
+        }
+        rows
     }
     pub(super) fn toggle_font_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.font_menu.is_some() {
@@ -177,6 +200,7 @@ impl NotesView {
             field,
             cursor: 0,
             query: String::new(),
+            cached_rows: None,
             _subscriptions: subscriptions,
         });
         let current = self.current_font_row(cx);
@@ -319,9 +343,10 @@ impl NotesView {
                 .child(format!("No fonts match “{query}”"))
                 .into_any_element()
         } else {
-            uniform_list(
-                "font-menu-list",
+            virtual_list(
+                "font-list",
                 count,
+                ROW_HEIGHT,
                 cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                     let rows = this.font_rows(cx);
                     let mut elements = Vec::new();

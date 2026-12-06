@@ -161,7 +161,12 @@ pub fn fit_in(
     let whole = [0.0, 0.0, 1.0, 1.0];
     let [x, y, w, h] = rect;
     let (iw, ih) = (size.0 as f32, size.1 as f32);
-    if fit.is_none() || iw <= 0.0 || ih <= 0.0 || w <= 0.0 || h <= 0.0 { return (rect, whole); }
+    if fit.is_none()
+        || !(iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0)
+        || !(iw.is_finite() && ih.is_finite() && w.is_finite() && h.is_finite())
+    {
+        return (rect, whole);
+    }
     let [kx, ky] = place.share();
     let u = if (w - w.round()).abs() < 1.0 / 512.0 && (h - h.round()).abs() < 1.0 / 512.0 {
         snap_weight.clamp(0.0, 1.0)

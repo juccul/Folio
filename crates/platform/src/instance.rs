@@ -23,21 +23,47 @@ pub fn activate_running_instance(root: &Path, activation_token: Option<&str>) ->
     let Ok(name) = endpoint(root) else {
         return false;
     };
-    let Ok(mut stream) = connect(&name) else {
-        return false;
-    };
     let token: String = activation_token
         .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_control())
         .collect();
-    if writeln!(stream, "{REQUEST} {token}").is_err() {
-        return false;
+    #[cfg(windows)]
+    {
+        // Named pipe I/O on Windows is synchronous; bound the exchange so a
+        // stalled peer cannot hang the launching process indefinitely.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = std::thread::Builder::new()
+            .name("folio-activate".into())
+            .spawn(move || {
+                let ok = (|| {
+                    let mut stream = connect(&name).ok()?;
+                    writeln!(stream, "{REQUEST} {token}").ok()?;
+                    let mut reply = String::new();
+                    BufReader::new(stream.take(64))
+                        .read_line(&mut reply)
+                        .ok()
+                        .filter(|_| reply.trim_end() == REPLY)
+                        .map(|_| ())
+                })()
+                .is_some();
+                let _ = tx.send(ok);
+            });
+        return rx.recv_timeout(TIMEOUT).unwrap_or(false);
     }
-    let mut reply = String::new();
-    BufReader::new(stream.take(64))
-        .read_line(&mut reply)
-        .is_ok_and(|_| reply.trim_end() == REPLY)
+    #[cfg(not(windows))]
+    {
+        let Ok(mut stream) = connect(&name) else {
+            return false;
+        };
+        if writeln!(stream, "{REQUEST} {token}").is_err() {
+            return false;
+        }
+        let mut reply = String::new();
+        BufReader::new(stream.take(64))
+            .read_line(&mut reply)
+            .is_ok_and(|_| reply.trim_end() == REPLY)
+    }
 }
 
 /// Accept activation requests for `root` on a background thread. The caller
@@ -45,15 +71,43 @@ pub fn activate_running_instance(root: &Path, activation_token: Option<&str>) ->
 /// activation token and returns whether the window was activated.
 pub fn listen_for_activation(
     root: &Path,
-    activate: impl Fn(Option<String>) -> bool + Send + 'static,
+    activate: impl Fn(Option<String>) -> bool + Send + Sync + 'static,
 ) -> std::io::Result<()> {
     let name = endpoint(root)?;
     let mut listener = bind(&name)?;
+    let activate = std::sync::Arc::new(activate);
     std::thread::Builder::new()
         .name("folio-instance".into())
         .spawn(move || {
+            #[cfg(windows)]
+            let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             while let Ok(stream) = accept(&mut listener) {
-                handle(stream, &activate);
+                #[cfg(windows)]
+                {
+                    use std::sync::atomic::Ordering;
+                    // Cap concurrent handlers so a stalled named-pipe client cannot
+                    // block future activations or exhaust OS threads.
+                    if active.load(Ordering::Acquire) >= 8 {
+                        continue;
+                    }
+                    struct Guard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    active.fetch_add(1, Ordering::AcqRel);
+                    let guard = Guard(active.clone());
+                    let activate = activate.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("folio-instance-peer".into())
+                        .spawn(move || {
+                            let _guard = guard;
+                            handle(stream, activate.as_ref());
+                        });
+                }
+                #[cfg(not(windows))]
+                handle(stream, activate.as_ref());
             }
         })?;
     Ok(())
@@ -80,12 +134,18 @@ fn handle(mut stream: Stream, activate: &impl Fn(Option<String>) -> bool) {
 /// A stable FNV-1a hash; builds from different releases must agree on it.
 fn library_key(root: &Path) -> std::io::Result<String> {
     let root = std::fs::canonicalize(root)?;
-    let hash = root
-        .to_string_lossy()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        root.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let owned = root.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = owned.as_bytes();
+    let hash = bytes.iter().copied().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
     Ok(format!("io.github.folio.Notes-{hash:016x}"))
 }
 

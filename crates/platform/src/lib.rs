@@ -88,9 +88,25 @@ pub fn default_data_dir() -> PathBuf {
     #[cfg(not(windows))]
     if let Some(p) = std::env::var_os("XDG_DATA_HOME").filter(|p| Path::new(p).is_absolute()) {
         PathBuf::from(p).join("folio")
+    } else if let Some(home) = std::env::var_os("HOME").filter(|p| Path::new(p).is_absolute()) {
+        PathBuf::from(home).join(".local/share/folio")
     } else {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/folio")
+        std::env::temp_dir().join("folio")
     }
+}
+
+/// Compare two directory paths accounting for symlinks and Windows `\\?\`
+/// verbatim prefixes produced by `fs::canonicalize`.
+pub fn same_directory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |path: &Path| {
+        std::fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    norm(a) == norm(b)
 }
 
 fn remembered_library(config: &Path) -> Option<PathBuf> {
@@ -132,17 +148,23 @@ fn windows_data_dir() -> PathBuf {
     // SAFETY: the API owns the returned nul-terminated buffer until CoTaskMemFree.
     let result =
         unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut path) };
-    if result >= 0 && !path.is_null() {
-        let value = unsafe {
-            let mut length = 0;
-            while *path.add(length) != 0 {
-                length += 1;
-            }
-            let value = std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, length));
-            CoTaskMemFree(path.cast());
-            value
+    if !path.is_null() {
+        let value = if result >= 0 {
+            Some(unsafe {
+                let mut length = 0;
+                while *path.add(length) != 0 {
+                    length += 1;
+                }
+                std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, length))
+            })
+        } else {
+            None
         };
-        return value.into();
+        // SAFETY: SHGetKnownFolderPath requires freeing non-null buffers even on failure.
+        unsafe { CoTaskMemFree(path.cast()) };
+        if let Some(value) = value {
+            return value.into();
+        }
     }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -330,7 +352,13 @@ fn resume_windows_worker(pid: u32) -> std::io::Result<()> {
                     entry.th32ThreadID,
                 );
                 if thread.is_null() {
-                    return Err(std::io::Error::last_os_error());
+                    let error = std::io::Error::last_os_error();
+                    // ERROR_INVALID_PARAMETER (87): transient helper thread exited before OpenThread.
+                    if error.raw_os_error() == Some(87) {
+                        found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+                        continue;
+                    }
+                    return Err(error);
                 }
                 let thread = OwnedHandle::from_raw_handle(thread);
                 let mut created: FILETIME = std::mem::zeroed();
@@ -474,10 +502,14 @@ pub fn run(
             }
         };
         if status.is_err() {
+            // Terminate the whole process group / job before reaping the leader so
+            // its PID cannot be reused before killpg runs.
             let _ = child.kill();
+            drop(group);
             let _ = child.wait();
+        } else {
+            drop(group);
         }
-        drop(group);
         let written = writer
             .map(|writer| {
                 writer
@@ -511,19 +543,20 @@ pub fn copy_asset(
     id: &str,
     extension: &str,
 ) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(root)?;
     let target = root.join(format!("{id}.{extension}"));
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let temporary = root.join(format!(
-        ".asset-{}",
-        format_args!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        )
+        ".asset-{}-{}-{seq}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
     ));
+    let mut created = false;
     let result = (|| {
         // Asset copies are owned by Folio. Do not inherit a source PDF/image's
         // read-only attribute; Windows requires write access when flushing it.
@@ -532,12 +565,13 @@ pub fn copy_asset(
             .write(true)
             .create_new(true)
             .open(&temporary)?;
+        created = true;
         std::io::copy(&mut input, &mut output)?;
         drop(output);
         publish_file(&temporary, &target)?;
         Ok::<_, std::io::Error>(())
     })();
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = std::fs::remove_file(&temporary);
     }
     result?;

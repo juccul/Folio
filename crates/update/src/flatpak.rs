@@ -103,6 +103,9 @@ impl Monitor {
     }
     pub fn restart(&self, data: &Path) -> Result<(), String> {
         use std::os::unix::ffi::OsStrExt;
+        let data = std::fs::canonicalize(data)
+            .or_else(|_| std::path::absolute(data))
+            .unwrap_or_else(|_| data.to_path_buf());
         if data.starts_with("/tmp") || data.starts_with("/var/tmp") {
             return Err("This library is in the sandbox's temporary directory. Move it to persistent app storage before restarting to update".into());
         }
@@ -221,12 +224,23 @@ fn download_on_connection(
         if last_progress.elapsed() > Duration::from_secs(timeout) {
             return Err("Flatpak stopped reporting progress. Your current version is safe; retry when the connection is available".into());
         }
-        let message = future::block_on(future::race(async { stream.next().await }, async {
-            async_io::Timer::after(Duration::from_millis(500)).await;
-            None
-        }));
-        let Some(message) = message else { continue };
-        let message = message.map_err(|e| e.to_string())?;
+        let tick = future::block_on(future::race(
+            async { Some(stream.next().await) },
+            async {
+                async_io::Timer::after(Duration::from_millis(500)).await;
+                None
+            },
+        ));
+        let message = match tick {
+            None => continue,
+            Some(Some(message)) => message.map_err(|e| e.to_string())?,
+            Some(None) => {
+                return Err(
+                    "Lost connection to the Flatpak update portal. Your current version is safe; retry later"
+                        .into(),
+                );
+            }
+        };
         let header = message.header();
         if header.path() != Some(&monitor.path.as_ref()) {
             continue;

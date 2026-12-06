@@ -105,6 +105,7 @@ pub struct Updater {
 }
 enum Event {
     State(State),
+    CheckState(State),
     CheckError(Option<String>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +203,14 @@ impl Updater {
         for event in self.events.try_iter() {
             match event {
                 Event::State(state) => self.state = state,
+                Event::CheckState(state) => {
+                    if !matches!(
+                        self.state,
+                        State::Downloading { .. } | State::Preparing { .. } | State::Exit
+                    ) {
+                        self.state = state;
+                    }
+                }
                 Event::CheckError(error) => {
                     self.check_error = error;
                     if self.state == State::Checking {
@@ -255,10 +264,19 @@ impl Updater {
         if self.state.can_restart()
             && let Some(command) = &self.command
         {
+            let version = self.state.version().unwrap().to_owned();
             self.state = State::Preparing {
-                version: self.state.version().unwrap().into(),
+                version: version.clone(),
             };
-            return command.send(Command::Restart(data)).is_ok();
+            if command.send(Command::Restart(data)).is_ok() {
+                return true;
+            }
+            self.command = None;
+            self.state = State::Failed {
+                version,
+                error: "The update service stopped. Restart Folio to try again.".into(),
+                ready: true,
+            };
         }
         false
     }
@@ -306,6 +324,7 @@ fn client() -> Result<Client, String> {
         .https_only(true)
         .user_agent(concat!("Folio/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .timeout(Duration::from_secs(60 * 60))
         .build()
         .map_err(|e| e.to_string())
@@ -434,13 +453,20 @@ fn worker_session(
     #[cfg(target_os = "linux")]
     let mut flatpak_ready = None;
     loop {
-        let command = if Instant::now() >= next_check {
-            Command::Check
-        } else {
-            match commands.recv_timeout(next_check.saturating_duration_since(Instant::now())) {
-                Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => Command::Check,
+        let command = match commands.try_recv() {
+            Ok(command) => command,
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {
+                if Instant::now() >= next_check {
+                    Command::Check
+                } else {
+                    match commands.recv_timeout(next_check.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => Command::Check,
+                    }
+                }
             }
         };
         if cancel.load(Ordering::Relaxed) {
@@ -479,7 +505,7 @@ fn worker_session(
                                         backend.asset(&candidate),
                                     );
                             }
-                            let _ = events.send(Event::State(if ready {
+                            let _ = events.send(Event::CheckState(if ready {
                                 State::Ready {
                                     version: candidate.version.clone(),
                                 }
@@ -496,7 +522,7 @@ fn worker_session(
                             {
                                 flatpak_ready = None;
                             }
-                            let _ = events.send(Event::State(State::Current));
+                            let _ = events.send(Event::CheckState(State::Current));
                         }
                         // Persist current metadata too, so an obsolete offer cannot
                         // return on restart. Preserve staged packages/recovery jobs.
@@ -624,7 +650,7 @@ fn worker_session(
                     {
                         flatpak_ready = None;
                     }
-                    next_check = Instant::now();
+                    next_check = Instant::now() + Duration::from_secs(10 * 60);
                 }
                 let _ = events.send(Event::State(match result {
                     Ok(()) => State::Exit,

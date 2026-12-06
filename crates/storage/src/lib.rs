@@ -178,7 +178,7 @@ impl Delta {
         }
         // A replacement includes before and after snapshots of the same page,
         // and commands can touch one object more than once. Persist its final
-        // document value once rather than serializing and writing it repeatedly.
+        // document value once per (page, id) rather than writing it repeatedly.
         if objects.len() > 1 {
             let mut written = std::collections::HashSet::with_capacity(objects.len());
             objects.retain(|write| written.insert((write.page, write.id)));
@@ -201,7 +201,11 @@ impl Delta {
         let page_structure_changed = cmd.changes.iter().any(|c| matches!(c, Change::Page { .. }));
         let all_pages = cmd.changes.iter().any(|c| {
             matches!(c, Change::Page { .. })
-                || matches!(c,Change::Metadata {before,after} if before.trashed && !after.trashed)
+                || matches!(
+                    c,
+                    Change::Metadata { before, after }
+                        if before.trashed != after.trashed && !doc.metadata.trashed
+                )
         });
         // Build headers and searchable text only for pages actually changed.
         let mut delta = Self {
@@ -280,7 +284,7 @@ fn read_ahead_for_integrity(path: &Path) {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(&path)?;
@@ -434,16 +438,34 @@ impl Store {
     pub fn library_preview(&self, note: Id, cover: Option<Id>) -> Result<Option<(Page, usize)>> {
         let mut interner = intern::StrokeInterner::default();
         let tx = self.connection.unchecked_transaction()?;
-        let header: Option<String> = tx.query_row(
-            "SELECT header FROM pages WHERE note_id=?1 ORDER BY CASE WHEN id=?2 THEN 0 ELSE 1 END,position LIMIT 1",
-            params![note.to_string(), cover.map(|id| id.to_string())], |r| r.get(0)).optional()?;
+        let note_str = note.to_string();
+        let header: Option<String> = if let Some(cover_id) = cover {
+            tx.query_row(
+                "SELECT header FROM pages WHERE note_id=?1 AND id=?2 LIMIT 1",
+                params![&note_str, cover_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let header: Option<String> = match header {
+            Some(header) => Some(header),
+            None => tx
+                .query_row(
+                    "SELECT header FROM pages WHERE note_id=?1 ORDER BY position LIMIT 1",
+                    [&note_str],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
         let Some(header) = header else {
             return Ok(None);
         };
         let header: PageHeader = serde_json::from_str(&header)?;
         let count = tx.query_row(
             "SELECT count(*) FROM pages WHERE note_id=?1",
-            [note.to_string()],
+            [&note_str],
             |r| r.get::<_, i64>(0),
         )?;
         let objects = {
@@ -494,22 +516,13 @@ impl Store {
         let Some(metadata) = metadata else {
             return Ok(None);
         };
+        let note_str = id.to_string();
         let mut pages = Vec::new();
         let mut q = self
             .connection
             .prepare("SELECT header FROM pages WHERE note_id=?1 ORDER BY position")?;
-        let mut object_query = self
-            .connection
-            .prepare_cached("SELECT data FROM objects WHERE page_id=?1")?;
-        for row in q.query_map([id.to_string()], |r| r.get::<_, String>(0))? {
+        for row in q.query_map([&note_str], |r| r.get::<_, String>(0))? {
             let mut h: PageHeader = serde_json::from_str(&row?)?;
-            let mut objects = std::collections::BTreeMap::new();
-            let mut obj_rows = object_query.query([h.id.to_string()])?;
-            while let Some(obj_row) = obj_rows.next()? {
-                let mut o = binary::decode_object_ref(obj_row.get_ref(0)?)?;
-                interner.object(&mut o);
-                objects.insert(o.id(), Arc::new(o));
-            }
             h.order.shrink_to_fit();
             h.ink_text.shrink_to_fit();
             h.groups.shrink_to_fit();
@@ -517,7 +530,7 @@ impl Store {
                 ink_text: h.ink_text,
                 id: h.id,
                 properties: h.properties,
-                objects,
+                objects: std::collections::BTreeMap::new(),
                 order: h.order,
                 groups: h.groups,
                 revision: h.revision,
@@ -529,6 +542,24 @@ impl Store {
             .enumerate()
             .map(|(index, page)| (page.id, index))
             .collect();
+        // Load all objects for the note in a single joined query instead of N+1 per-page queries.
+        let mut object_query = self.connection.prepare_cached(
+            "SELECT o.page_id, o.data FROM objects o JOIN pages p ON p.id=o.page_id WHERE p.note_id=?1",
+        )?;
+        let mut obj_rows = object_query.query([&note_str])?;
+        while let Some(obj_row) = obj_rows.next()? {
+            let page_id_str = obj_row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| Error::Invalid("Invalid object page ID".into()))?;
+            let page_id = Id::parse_str(page_id_str)
+                .map_err(|_| Error::Invalid("Invalid object page ID".into()))?;
+            if let Some(&idx) = page_indices.get(&page_id) {
+                let mut o = binary::decode_object_ref(obj_row.get_ref(1)?)?;
+                interner.object(&mut o);
+                pages[idx].objects.insert(o.id(), Arc::new(o));
+            }
+        }
         let mut drafts = self
             .connection
             .prepare("SELECT page_id,data FROM drafts WHERE note_id=?1")?;
@@ -639,10 +670,15 @@ impl Store {
                     params![o.id.to_string(), o.page.to_string(), encoded],
                 )?;
             } else {
-                execute_cached(&tx, "DELETE FROM objects WHERE id=?1", [o.id.to_string()])?;
+                execute_cached(
+                    &tx,
+                    "DELETE FROM objects WHERE id=?1 AND page_id=?2",
+                    params![o.id.to_string(), o.page.to_string()],
+                )?;
             }
         }
         if delta.authoritative {
+            execute_cached(&tx, "DELETE FROM drafts WHERE note_id=?1", [&note])?;
             for page in &delta.pages {
                 execute_cached(
                     &tx,
@@ -1023,14 +1059,18 @@ impl Persistence {
                                 pending_settings = None;
                             }
                         }
-                        Work::Checkpoint => {
-                            if let Err(e) = store.checkpoint() {
+                        Work::Checkpoint => match store.checkpoint() {
+                            Ok(path) => {
+                                prune_checkpoints(&path);
+                                last_checkpoint = std::time::Instant::now();
+                            }
+                            Err(e) => {
                                 send_receipt(Receipt {
                                     sequence: 0,
                                     result: Err(e.to_string()),
                                 });
                             }
-                        }
+                        },
                         Work::Flush(reply) => {
                             may_checkpoint = false;
                             pending_notebooks
@@ -1122,12 +1162,18 @@ impl Persistence {
         Ok(self.sequence)
     }
     pub fn draft(&self, note: Id, page: Id, id: Id, value: Option<Arc<Object>>) {
-        let _ = self.sender.try_send(Work::Draft {
+        let work = Work::Draft {
             note,
             page,
             id,
             value,
-        });
+        };
+        if matches!(work, Work::Draft { value: None, .. }) {
+            // Never drop a draft deletion; an orphaned draft would resurrect on reload.
+            let _ = self.sender.send(work);
+        } else {
+            let _ = self.sender.try_send(work);
+        }
     }
     pub fn delete_notebook(&self, id: Id) {
         let _ = self.sender.send(Work::DeleteNotebook(id));
@@ -1285,6 +1331,37 @@ mod tests {
         store.save(&Delta::full(&document)).unwrap();
         store.save(&delta).unwrap();
         assert_eq!(store.load(document.metadata.id).unwrap().unwrap(), document);
+        // Trashing removes FTS rows and untrash (undo-of-trash) via Change::Metadata re-indexes.
+        let mut trashed = document.clone();
+        trashed.metadata.trashed = true;
+        let trash_cmd = Command {
+            label: "Trash".into(),
+            changes: vec![Change::Metadata {
+                before: document.metadata.clone(),
+                after: trashed.metadata.clone(),
+            }],
+        };
+        let indexed_rows = |store: &Store| -> i64 {
+            store
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM search WHERE note_id=?1",
+                    [document.metadata.id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        store.save(&Delta::command(&trashed, &trash_cmd)).unwrap();
+        assert_eq!(indexed_rows(&store), 0);
+        let untrash_cmd = Command {
+            label: "Restore".into(),
+            changes: vec![Change::Metadata {
+                before: trashed.metadata.clone(),
+                after: document.metadata.clone(),
+            }],
+        };
+        store.save(&Delta::command(&document, &untrash_cmd)).unwrap();
+        assert_eq!(indexed_rows(&store), document.pages.len() as i64);
         drop(store);
         std::fs::remove_file(path).unwrap();
     }

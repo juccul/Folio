@@ -17,6 +17,9 @@ impl Controller {
         self.insert_text_box(String::new(), position)
     }
     fn insert_text_box(&mut self, text: String, position: Point) -> Id {
+        if self.read_only() {
+            return Id::nil();
+        }
         let object = Object::Text(TextBlock {
             id: Id::new_v4(),
             text,

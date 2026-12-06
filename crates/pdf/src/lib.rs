@@ -36,33 +36,22 @@ pub fn import_with_password(
     // The password-aware loader decrypts raw objects and object streams while
     // parsing; loading first and decrypting later can omit encrypted page trees.
     let mut document = if encrypted {
-        lopdf::Document::load_with_password(path, password.unwrap_or(""))
-            .map_err(|_| Error::PasswordRequired)?
+        lopdf::Document::load_with_password(path, password.unwrap_or("")).map_err(|e| match e {
+            lopdf::Error::Decryption(_) | lopdf::Error::InvalidPassword => Error::PasswordRequired,
+            lopdf::Error::IO(io) => Error::Io(io),
+            other => Error::Invalid(other.to_string()),
+        })?
     } else {
         lopdf::Document::load(path).map_err(|e| Error::Invalid(e.to_string()))?
-    };
-    let id = Id::new_v4();
-    let original = folio_platform::copy_asset(path, assets, &id.to_string(), "pdf")?;
-    let name = if encrypted {
-        let unlocked = assets.join(format!("{id}-unlocked.pdf"));
-        let temporary = assets.join(format!("{id}-unlocking.tmp"));
-        document
-            .save(&temporary)
-            .map_err(|e| Error::Invalid(e.to_string()))?;
-        folio_platform::publish_file(&temporary, &unlocked)?;
-        unlocked.file_name().unwrap().to_string_lossy().into_owned()
-    } else {
-        original.file_name().unwrap().to_string_lossy().into_owned()
     };
     let source_pages = document.get_pages();
     if source_pages.is_empty() {
         return Err(Error::Invalid("PDF has no pages".into()));
     }
-    let mut pages = Vec::with_capacity(source_pages.len());
-    for (number, page_id) in source_pages {
-        let mut value = inherited(&document, page_id, b"CropBox")
-            .or_else(|| inherited(&document, page_id, b"MediaBox"))
-            .ok_or_else(|| Error::Invalid("PDF page has no size".into()))?;
+    let resolve_box = |page_id: lopdf::ObjectId, key: &[u8]| -> Result<Option<[f32; 4]>, Error> {
+        let Some(mut value) = inherited(&document, page_id, key) else {
+            return Ok(None);
+        };
         if let lopdf::Object::Reference(id) = value {
             value = document
                 .get_object(id)
@@ -72,13 +61,48 @@ pub fn import_with_password(
         let values = value
             .as_array()
             .map_err(|e| Error::Invalid(e.to_string()))?;
-        let n = |i: usize| values.get(i).and_then(|v| v.as_float().ok()).unwrap_or(0.);
+        if values.len() < 4 {
+            return Err(Error::Invalid("Invalid PDF page box".into()));
+        }
+        let n = |i: usize| -> Result<f32, Error> {
+            values[i]
+                .as_float()
+                .map_err(|e| Error::Invalid(e.to_string()))
+        };
+        let (x0, y0, x1, y1) = (n(0)?, n(1)?, n(2)?, n(3)?);
+        Ok(Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]))
+    };
+    let resolve_obj = |obj: lopdf::Object| -> Option<lopdf::Object> {
+        if let lopdf::Object::Reference(id) = obj {
+            document.get_object(id).ok().cloned()
+        } else {
+            Some(obj)
+        }
+    };
+    // Validate every page's geometry before writing any files into `assets/`.
+    let mut specs = Vec::with_capacity(source_pages.len());
+    for (number, page_id) in source_pages {
+        let media = resolve_box(page_id, b"MediaBox")?;
+        let crop = resolve_box(page_id, b"CropBox")?;
+        let rect = match (media, crop) {
+            (Some(m), Some(c)) => [
+                m[0].max(c[0]),
+                m[1].max(c[1]),
+                m[2].min(c[2]),
+                m[3].min(c[3]),
+            ],
+            (None, Some(c)) => c,
+            (Some(m), None) => m,
+            (None, None) => return Err(Error::Invalid("PDF page has no size".into())),
+        };
         let unit = inherited(&document, page_id, b"UserUnit")
+            .and_then(&resolve_obj)
             .and_then(|v| v.as_float().ok())
             .filter(|v| v.is_finite() && *v > 0.)
             .unwrap_or(1.);
-        let (mut width, mut height) = ((n(2) - n(0)) * unit, (n(3) - n(1)) * unit);
+        let (mut width, mut height) = ((rect[2] - rect[0]) * unit, (rect[3] - rect[1]) * unit);
         let rotation = inherited(&document, page_id, b"Rotate")
+            .and_then(&resolve_obj)
             .and_then(|v| v.as_i64().ok())
             .unwrap_or(0)
             .rem_euclid(360);
@@ -88,6 +112,31 @@ pub fn import_with_password(
         if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
             return Err(Error::Invalid("Invalid PDF page size".into()));
         }
+        specs.push((number, width, height));
+    }
+    let id = Id::new_v4();
+    let original = folio_platform::copy_asset(path, assets, &id.to_string(), "pdf")?;
+    let name = if encrypted {
+        let unlocked = assets.join(format!("{id}-unlocked.pdf"));
+        let temporary = assets.join(format!("{id}-unlocking.tmp"));
+        let saved = (|| -> Result<(), Error> {
+            document
+                .save(&temporary)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            folio_platform::publish_file(&temporary, &unlocked)?;
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            let _ = std::fs::remove_file(&temporary);
+            let _ = std::fs::remove_file(&original);
+            return Err(error);
+        }
+        unlocked.file_name().unwrap().to_string_lossy().into_owned()
+    } else {
+        original.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    let mut pages = Vec::with_capacity(specs.len());
+    for (number, width, height) in specs {
         let mut page = Page::new();
         page.properties = PageProperties {
             bookmark: None,
@@ -144,7 +193,14 @@ pub fn render_preview_scaled(
             None,
             Duration::from_secs(30),
         )?;
-        folio_platform::publish_file(&generated, &target)?;
+        if let Err(error) = folio_platform::publish_file(&generated, &target) {
+            if target.is_file() {
+                // Another worker concurrently published the same preview (Windows sharing error).
+                let _ = std::fs::remove_file(&generated);
+                return Ok(());
+            }
+            return Err(error.into());
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -153,13 +209,14 @@ pub fn render_preview_scaled(
     result
 }
 fn checked_asset(assets: &Path, name: &str) -> Result<std::path::PathBuf, Error> {
-    if Path::new(name)
-        .components()
-        .any(|p| !matches!(p, std::path::Component::Normal(_)))
-    {
+    let p = Path::new(name);
+    let mut components = p.components();
+    let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if name.is_empty() || p.is_absolute() || !single_normal {
         return Err(Error::Invalid("Invalid PDF asset name".into()));
     }
-    Ok(assets.join(name))
+    Ok(assets.join(p))
 }
 
 #[cfg(test)]

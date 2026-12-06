@@ -22,10 +22,10 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 pub fn asset_path(root: &Path, name: &str) -> Result<PathBuf> {
     let p = Path::new(name);
-    if p.is_absolute()
-        || p.components()
-            .any(|p| !matches!(p, std::path::Component::Normal(_)))
-    {
+    let mut components = p.components();
+    let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if name.is_empty() || p.is_absolute() || !single_normal {
         return Err(Error::Invalid("Invalid asset path".into()));
     }
     Ok(root.join(p))
@@ -106,18 +106,24 @@ fn write_object_svg(
                 Alignment::Center => ("middle", o.rect.center().x),
                 Alignment::Right => ("end", o.rect.max.x),
             };
-            for (i, line) in text_lines(o).iter().enumerate() {
-                let prefix = match o.list {
-                    ListStyle::None => String::new(),
-                    ListStyle::Bullet => "• ".into(),
-                    ListStyle::Numbered => format!("{}. ", i + 1),
+            let mut paragraph_index = 0usize;
+            for (i, (para_start, line)) in text_lines(o).iter().enumerate() {
+                let prefix = if *para_start {
+                    paragraph_index += 1;
+                    match o.list {
+                        ListStyle::None => String::new(),
+                        ListStyle::Bullet => "• ".into(),
+                        ListStyle::Numbered => format!("{paragraph_index}. "),
+                    }
+                } else {
+                    String::new()
                 };
                 let _ = write!(
                     out,
                     "<tspan x=\"{x}\" y=\"{}\" text-anchor=\"{anchor}\" xml:space=\"preserve\">{}{}</tspan>",
                     o.rect.min.y + o.font_size * (1. + i as f32 * 1.4),
                     escape(&prefix),
-                    escape(line)
+                    escape(line.trim_end())
                 );
             }
             out.push_str("</text>");
@@ -195,7 +201,7 @@ pub fn object_svg(object: &Object, assets: &Path) -> Result<String> {
 }
 /// Word wrapping uses the same local font shaping as SVG/PDF export. Explicit
 /// newlines remain paragraph boundaries; long individual words are retained.
-fn text_lines(o: &TextBlock) -> Vec<String> {
+fn text_lines(o: &TextBlock) -> Vec<(bool, String)> {
     let width = o.rect.width().max(o.font_size);
     let options = text_block_options(o);
     let measure = |text: &str| {
@@ -221,21 +227,25 @@ fn text_lines(o: &TextBlock) -> Vec<String> {
         measure(text.trim_end())
     })
     .into_iter()
-    .map(|range| o.text[range].to_string())
+    .map(|range| {
+        let para_start = range.start == 0 || o.text.as_bytes()[range.start - 1] == b'\n';
+        (para_start, o.text[range].to_string())
+    })
     .collect()
 }
 fn image_svg(name: &str, r: Rect, assets: &Path) -> Result<String> {
     let data = std::fs::read(asset_path(assets, name)?)?;
-    let mime = if name.ends_with(".jpg") || name.ends_with(".jpeg") {
+    let lower = name.to_ascii_lowercase();
+    let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
-    } else if name.ends_with(".webp") {
+    } else if lower.ends_with(".webp") {
         "image/webp"
     } else {
         "image/png"
     };
     let encoded = base64::engine::general_purpose::STANDARD.encode(data);
     Ok(format!(
-        "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" href=\"data:{mime};base64,{encoded}\"/>",
+        "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"data:{mime};base64,{encoded}\"/>",
         r.min.x,
         r.min.y,
         r.width(),
@@ -246,8 +256,10 @@ fn image_svg(name: &str, r: Rect, assets: &Path) -> Result<String> {
 fn export_region(page: &Page) -> Rect {
     let p = &page.properties;
     if p.infinite {
+        let hidden = page.hidden_sources();
         page.objects
             .values()
+            .filter(|o| !hidden.contains(&o.id()))
             .map(|o| o.bounds())
             .reduce(|a, b| a.union(b))
             .unwrap_or(Rect::new(0., 0., p.width, p.height))
@@ -365,7 +377,9 @@ fn paper_svg(p: &PageProperties, r: Rect, assets: &Path) -> Result<String> {
         r.height()
     );
     if let Some(pdf) = &p.pdf {
-        if let Some(asset) = &pdf.preview_asset {
+        if let Some(asset) = &pdf.preview_asset
+            && asset_path(assets, asset)?.is_file()
+        {
             body.push_str(&image_svg(
                 asset,
                 Rect::new(0., 0., p.width, p.height),
@@ -412,18 +426,19 @@ pub fn raster_object_limited(
         return raster_image_object(img, assets, max_pixels);
     }
     let body = object_svg(object, assets)?;
-    let needs_fonts = match object {
-        Object::Stroke(_) | Object::Shape(_) | Object::Image(_) => false,
-        Object::Equation(e) => e
-            .rendered_svg
-            .as_deref()
-            .is_none_or(|svg| svg.contains("<text")),
-        Object::Text(_) => true,
-    };
-    let options = if needs_fonts {
-        svg_options()
-    } else {
-        resvg::usvg::Options::default()
+    let options = match object {
+        Object::Stroke(_) | Object::Shape(_) | Object::Image(_) => resvg::usvg::Options::default(),
+        Object::Text(text) => text_block_options(text),
+        Object::Equation(e) => {
+            if e.rendered_svg
+                .as_deref()
+                .is_none_or(|svg| svg.contains("<text") || svg.contains(":text"))
+            {
+                svg_options()
+            } else {
+                resvg::usvg::Options::default()
+            }
+        }
     };
     let mut bounds = object.bounds().expand(3.);
     if matches!(object, Object::Text(_)) {
@@ -473,8 +488,24 @@ fn raster_image_object(
         .min(((max_pixels.max(1) as f32) / (bounds.width() * bounds.height()).max(1.)).sqrt())
         .min(4096. / bounds.width().max(1.))
         .min(4096. / bounds.height().max(1.));
-    if !scale.is_finite() || scale <= 0. {
-        return Err(Error::Invalid("Export scale must be finite and positive".into()));
+    if !scale.is_finite()
+        || scale <= 0.
+        || ![
+            bounds.min.x,
+            bounds.min.y,
+            bounds.max.x,
+            bounds.max.y,
+            bounds.width(),
+            bounds.height(),
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        || bounds.width() < 0.
+        || bounds.height() < 0.
+    {
+        return Err(Error::Invalid(
+            "Export bounds and scale must be finite and valid".into(),
+        ));
     }
     let out_w = (bounds.width() * scale).ceil() as u32;
     let out_h = (bounds.height() * scale).ceil() as u32;
@@ -564,8 +595,24 @@ pub fn raster_ink_strokes<'a>(
     bounds: Rect,
     scale: f32,
 ) -> Result<resvg::tiny_skia::Pixmap> {
-    if !scale.is_finite() || scale <= 0. {
-        return Err(Error::Invalid("Export scale must be finite and positive".into()));
+    if !scale.is_finite()
+        || scale <= 0.
+        || ![
+            bounds.min.x,
+            bounds.min.y,
+            bounds.max.x,
+            bounds.max.y,
+            bounds.width(),
+            bounds.height(),
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        || bounds.width() < 0.
+        || bounds.height() < 0.
+    {
+        return Err(Error::Invalid(
+            "Export bounds and scale must be finite and valid".into(),
+        ));
     }
     let w = (bounds.width() * scale - 1e-3).ceil().max(1.) as u32;
     let h = (bounds.height() * scale - 1e-3).ceil().max(1.) as u32;
@@ -687,53 +734,55 @@ fn minimal_fonts() -> Option<&'static MinimalFonts> {
     MINIMAL
         .get_or_init(|| {
             let mut db = resvg::usvg::fontdb::Database::new();
+            let win_fonts = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("Fonts");
+            let win_segoe = win_fonts.join("segoeui.ttf");
+            let win_arial = win_fonts.join("arial.ttf");
+            let win_times = win_fonts.join("times.ttf");
+            let win_consola = win_fonts.join("consola.ttf");
+            let sans_candidates = [
+                "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+                "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+                "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                win_segoe.to_str().unwrap_or(r"C:\Windows\Fonts\segoeui.ttf"),
+                win_arial.to_str().unwrap_or(r"C:\Windows\Fonts\arial.ttf"),
+            ];
+            let serif_candidates = [
+                "/usr/share/fonts/google-noto/NotoSerif-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSerif-Regular.ttf",
+                "/usr/share/fonts/liberation-serif-fonts/LiberationSerif-Regular.ttf",
+                "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+                "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+                "/System/Library/Fonts/Times.ttc",
+                win_times.to_str().unwrap_or(r"C:\Windows\Fonts\times.ttf"),
+            ];
+            let mono_candidates = [
+                "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
+                "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+                "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+                "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
+                "/System/Library/Fonts/Menlo.ttc",
+                win_consola.to_str().unwrap_or(r"C:\Windows\Fonts\consola.ttf"),
+            ];
             // Match `svg_options()` family priority so wrapping and rendering agree.
-            let sans = find_default_font(
-                &[
-                    "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
-                    "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-                    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
-                    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-                    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
-                    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                    "/System/Library/Fonts/Helvetica.ttc",
-                    "C:\\Windows\\Fonts\\segoeui.ttf",
-                    "C:\\Windows\\Fonts\\arial.ttf",
-                ],
-                "sans-serif",
-            )
-            .and_then(|p| load_family_variants(&mut db, &p));
-            let serif = find_default_font(
-                &[
-                    "/usr/share/fonts/google-noto/NotoSerif-Regular.ttf",
-                    "/usr/share/fonts/noto/NotoSerif-Regular.ttf",
-                    "/usr/share/fonts/liberation-serif-fonts/LiberationSerif-Regular.ttf",
-                    "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSerif.ttf",
-                    "/System/Library/Fonts/Times.ttc",
-                    "C:\\Windows\\Fonts\\times.ttf",
-                ],
-                "serif",
-            )
-            .and_then(|p| load_family_variants(&mut db, &p));
-            let mono = find_default_font(
-                &[
-                    "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
-                    "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
-                    "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
-                    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-                    "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
-                    "/System/Library/Fonts/Menlo.ttc",
-                    "C:\\Windows\\Fonts\\consola.ttf",
-                ],
-                "monospace",
-            )
-            .and_then(|p| load_family_variants(&mut db, &p));
+            let sans = find_default_font(&sans_candidates, "sans-serif")
+                .and_then(|p| load_family_variants(&mut db, &p));
+            let serif = find_default_font(&serif_candidates, "serif")
+                .and_then(|p| load_family_variants(&mut db, &p));
+            let mono = find_default_font(&mono_candidates, "monospace")
+                .and_then(|p| load_family_variants(&mut db, &p));
             let fallback = sans.clone().or_else(|| serif.clone()).or_else(|| mono.clone())?;
             db.set_sans_serif_family(sans.unwrap_or_else(|| fallback.clone()));
             db.set_serif_family(serif.unwrap_or_else(|| fallback.clone()));
@@ -839,12 +888,24 @@ fn svg_options() -> resvg::usvg::Options<'static> {
             let names = db
                 .faces()
                 .flat_map(|f| f.families.iter().map(|f| f.0.clone()))
-                .collect::<std::collections::HashSet<_>>();
+                .collect::<std::collections::BTreeSet<_>>();
             let choose = |preferences: &[&str]| {
                 preferences
                     .iter()
                     .find(|n| names.contains(**n))
                     .map(|n| n.to_string())
+                    .or_else(|| {
+                        names
+                            .iter()
+                            .find(|n| {
+                                let l = n.to_ascii_lowercase();
+                                !l.contains("ding")
+                                    && !l.contains("symbol")
+                                    && !l.contains("marlett")
+                                    && !l.contains("emoji")
+                            })
+                            .cloned()
+                    })
                     .or_else(|| names.iter().next().cloned())
                     .unwrap_or_else(|| "sans-serif".into())
             };
@@ -853,12 +914,26 @@ fn svg_options() -> resvg::usvg::Options<'static> {
                 "Noto Sans",
                 "Liberation Sans",
                 "DejaVu Sans",
+                "Segoe UI",
+                "Arial",
+                "Helvetica",
             ]));
-            db.set_serif_family(choose(&["Noto Serif", "Liberation Serif", "DejaVu Serif"]));
+            db.set_serif_family(choose(&[
+                "Noto Serif",
+                "Liberation Serif",
+                "DejaVu Serif",
+                "Times New Roman",
+                "Georgia",
+                "Times",
+            ]));
             db.set_monospace_family(choose(&[
                 "Adwaita Mono",
                 "Liberation Mono",
                 "DejaVu Sans Mono",
+                "Consolas",
+                "Cascadia Mono",
+                "Courier New",
+                "Menlo",
             ]));
             std::sync::Arc::new(db)
         })

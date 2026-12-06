@@ -393,7 +393,7 @@ pub type SharedString = String;
 /// hold `&'static str`. Each distinct name is stored once, however often a
 /// view asks for it (every build names the UI font), and only the families
 /// installed on the system ever come through here.
-fn intern_family(family: String) -> &'static str {
+pub fn intern_family(family: String) -> &'static str {
     thread_local! {
         static FAMILIES: RefCell<std::collections::HashSet<&'static str>> = RefCell::default();
     }
@@ -1699,8 +1699,9 @@ impl Div {
     pub fn track_bounds(self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.op(move |e| {
-            e.on_layout(move |s: &mut crate::AppState, r: [f32; 4]| {
+            e.on_layout_tx(move |s: &mut crate::AppState, r: [f32; 4], tx: &mut Tx| {
                 s.view.get_mut().accessibility.set_bounds(&key, r);
+                tx.live_only();
             })
         })
     }
@@ -2395,6 +2396,18 @@ struct VirtualState {
 thread_local! {
     static VIRTUAL: RefCell<std::collections::HashMap<String, VirtualState>> =
         RefCell::new(std::collections::HashMap::new());
+    static VIRTUAL_TARGET: RefCell<std::collections::HashMap<String, usize>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+/// Hints a virtualized list that `index` is about to be scrolled into view,
+/// so the next build includes that row in its rendered range.
+pub fn hint_virtual_scroll(key: &str, index: usize) {
+    if key.is_empty() {
+        return;
+    }
+    VIRTUAL_TARGET.with(|t| {
+        t.borrow_mut().insert(key.to_owned(), index);
+    });
 }
 thread_local! {
     static SCROLL_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2440,7 +2453,7 @@ pub fn virtual_list<R: IntoElement + 'static>(
         .flex()
         .flex_col()
         .op(move |e| {
-            e.on_scroll_offset(move |at: rune::ScrollPos| {
+            e.chain_scroll_offset(move |at: rune::ScrollPos| {
                 // Measure in rows: the content's height over the row count
                 // is a row's real height, whatever the zoom.
                 let content = at.max[1] + at.viewport[1];
@@ -2461,11 +2474,29 @@ pub fn virtual_list<R: IntoElement + 'static>(
             })
         })
         .child(AnyElement::Lazy(Box::new(move |bcx: &mut BuildCx| {
-            let state = VIRTUAL.with(|v| v.borrow().get(&key).copied().unwrap_or_default());
+            let mut state = VIRTUAL.with(|v| v.borrow().get(&key).copied().unwrap_or_default());
+            let viewport = if state.viewport > 0. {
+                state.viewport
+            } else {
+                1600.
+            };
+            let max_offset = (count as f32 * row - viewport).max(0.);
+            if state.offset > max_offset {
+                state.offset = max_offset;
+            }
+            if let Some(target) = VIRTUAL_TARGET.with(|t| t.borrow_mut().remove(&key))
+                && target < count
+            {
+                let (start, end) = virtual_range(count, row, state.offset, state.viewport);
+                if target < start || target >= end {
+                    state.offset = (target as f32 * row).max(0.);
+                }
+            }
             let (start, end) = virtual_range(count, row, state.offset, state.viewport);
             VIRTUAL.with(|v| {
                 let mut v = v.borrow_mut();
                 let entry = v.entry(key.clone()).or_default();
+                entry.offset = state.offset;
                 entry.built = (start, end);
                 entry.built_at = state.offset;
             });
@@ -2530,7 +2561,7 @@ impl Div {
         let position = handle.position.clone();
         let thumb = handle.thumb.clone();
         this = this.op(move |e| {
-            e.on_scroll_offset(move |at: rune::ScrollPos| {
+            e.chain_scroll_offset(move |at: rune::ScrollPos| {
                 position.set(Some(at));
                 // The thumb Folio's settings draw: 4 pt inside the viewport.
                 let (viewport, range) = (at.viewport[1], at.max[1]);
@@ -2542,7 +2573,14 @@ impl Div {
             })
         });
         this.child(AnyElement::Lazy(Box::new(move |bcx: &mut BuildCx| {
-            if let Some(index) = handle.take_request() {
+            if let Some([x, y]) = handle.take_offset()
+                && !key.is_empty()
+            {
+                bcx.cx.effects.push(Effect::ScrollTo(key.clone(), x, y));
+            }
+            if let Some(index) = handle.take_request()
+                && !key.is_empty()
+            {
                 bcx.cx
                     .effects
                     .push(Effect::ScrollIntoView(format!("{key}-row-{index}")));
@@ -2842,6 +2880,7 @@ thread_local! {
 /// Starts a frame's drop targets afresh.
 pub fn begin_drops() {
     DROP_TARGETS.with(|t| t.borrow_mut().clear());
+    DROP_RECTS.with(|r| r.borrow_mut().clear());
     NEXT_DROP.with(|n| n.set(0));
 }
 /// The innermost drop target for the dragged type under `p`.
@@ -2946,10 +2985,11 @@ impl Div {
                 .push((key.clone(), std::any::TypeId::of::<T>(), handler))
         });
         self.op(move |e| {
-            e.on_layout(move |_: &mut crate::AppState, r: [f32; 4]| {
+            e.on_layout_tx(move |_: &mut crate::AppState, r: [f32; 4], tx: &mut Tx| {
                 DROP_RECTS.with(|rects| {
                     rects.borrow_mut().insert(key.clone(), r);
                 });
+                tx.live_only();
             })
         })
     }
@@ -3024,6 +3064,18 @@ impl Div {
                     let event = MouseUpEvent {
                         position: s.view.get_mut().mouse_position,
                         button: Some(MouseButton::Left),
+                        modifiers: Modifiers::from_mods(tx.mods()),
+                        click_count: 1,
+                    };
+                    let f = listener.0.clone();
+                    dispatch(s, tx, |view, window, cx| f(view, &event, window, cx));
+                })
+            }),
+            MouseButton::Middle => self.op(move |e| {
+                e.on_middle_press(move |s: &mut crate::AppState, tx: &mut Tx| {
+                    let event = MouseUpEvent {
+                        position: s.view.get_mut().mouse_position,
+                        button: Some(MouseButton::Middle),
                         modifiers: Modifiers::from_mods(tx.mods()),
                         click_count: 1,
                     };

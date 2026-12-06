@@ -219,7 +219,9 @@ impl NotesView {
             })
             .collect();
         let pitch = match laid.as_slice() {
-            [(a, top_a), .., (b, top_b)] if b > a => (top_b - top_a) / (b - a) as f32,
+            [(a, top_a), .., (b, top_b)] if b > a && top_b > top_a => {
+                ((top_b - top_a) / (b - a) as f32).max(1.)
+            }
             _ => 48.,
         };
         let Some((index, top)) = laid.first().copied() else {

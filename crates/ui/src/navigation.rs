@@ -269,6 +269,7 @@ impl NotesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_popovers();
         self.folder_menu = None;
         self.document_menu = Some((id, at));
         self.document_menu_tab = from_tab;
@@ -431,11 +432,10 @@ impl NotesView {
             .count();
         // Panel padding and edge, 2rem rows and separators with their margins,
         // following the interface scale.
-        let scale = self.controller.settings.ui_scale;
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
-        let menu_width = (224. * scale).min((width - 16.).max(1.));
-        let natural = (10. + entries.len() as f32 * 32. + separators as f32 * 9.) * scale;
+        let menu_width = 224_f32.min((width - 16.).max(1.));
+        let natural = 10. + entries.len() as f32 * 32. + separators as f32 * 9.;
         let menu_height = natural.min((height - 16.).max(1.));
         let (x, y) = context_menu_origin(
             (f32::from(at.x), f32::from(at.y)),
@@ -446,7 +446,7 @@ impl NotesView {
         // tall as the window leaves below it. The menu stays where it opened.
         let hosted = self.modal_hosted_in(MenuHost::Document);
         let (x, menu_width, menu_height) = if hosted {
-            let wide = (280. * scale).min((width - 16.).max(1.));
+            let wide = 280_f32.min((width - 16.).max(1.));
             (x.min((width - wide - 8.).max(8.)), wide, (height - y - 8.).max(menu_height))
         } else {
             (x, menu_width, menu_height)
@@ -574,10 +574,24 @@ impl NotesView {
                                 cx,
                             ),
                             DocumentMenuAction::Trash => {
+                                let was_active = !this.library_open && this.controller.active == id;
+                                let prior_index = this.open_tabs.iter().position(|tab| *tab == id);
                                 this.controller
                                     .manage_note(id, folio_app::NoteAction::Trash);
                                 if !note.trashed {
                                     this.open_tabs.retain(|tab| *tab != id);
+                                    if was_active {
+                                        this.finish_inline_text(w, cx);
+                                        if let Some(index) = prior_index
+                                            && !this.open_tabs.is_empty()
+                                        {
+                                            let next = this.open_tabs
+                                                [index.min(this.open_tabs.len() - 1)];
+                                            this.open_note(next);
+                                        } else {
+                                            this.show_library();
+                                        }
+                                    }
                                 }
                             }
                         }

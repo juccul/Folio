@@ -253,12 +253,12 @@ impl Controller {
             Point::new(padded.min.x, padded.max.y),
         ];
         let image = self.selection_has_image();
-        if let Some((i, corner)) = corners.iter().enumerate().find(|(i, corner)| {
+        if let Some((i, _corner)) = corners.iter().enumerate().find(|(i, corner)| {
             drawn[*i].distance(p) < 10. / zoom || corner.distance(p) < 10. / zoom
         }) {
             return Some(Interaction::Resize {
                 anchor: corners[(i + 2) % 4],
-                start: *corner,
+                start: p,
                 end: p,
                 uniform: image,
             });
@@ -279,13 +279,13 @@ impl Controller {
             Point::new(padded.min.x, center.y),
         ];
         if image
-            && let Some((i, side)) = sides.iter().enumerate().find(|(i, side)| {
+            && let Some((i, _side)) = sides.iter().enumerate().find(|(i, side)| {
                 drawn_sides[*i].distance(p) < 10. / zoom || side.distance(p) < 10. / zoom
             })
         {
             return Some(Interaction::Resize {
                 anchor: sides[(i + 2) % 4],
-                start: *side,
+                start: p,
                 end: p,
                 uniform: false,
             });
@@ -356,6 +356,7 @@ impl Controller {
     fn select_by_gesture(&mut self, ids: HashSet<Id>, stroke: Id) {
         self.session_mut().selection = ids;
         self.tool = Tool::Lasso;
+        self.selection_return_tool = Tool::Pen;
         self.temporary_selection = true;
         self.clear_ink_draft(stroke);
     }
@@ -473,6 +474,7 @@ impl Controller {
         }
     }
     fn end_interaction(&mut self, event: &PenEvent, p: Point) {
+        let p = self.clamp_to_page(p);
         let zoom = self.session().viewport.zoom;
         // Releasing a second click on a selected text box opens its editor.
         if let Some((id, start)) = self.text_click.take()
@@ -483,7 +485,9 @@ impl Controller {
             self.pending_text_edit = Some(id);
             return;
         }
-        if let Some(interaction) = &mut self.interaction {
+        if matches!(self.interaction, Some(Interaction::Erase { .. })) {
+            self.update_interaction(event, p);
+        } else if let Some(interaction) = &mut self.interaction {
             interaction.update_ink_endpoint(p, zoom);
             match interaction {
                 Interaction::Ink { builder, .. } => {
@@ -682,12 +686,19 @@ impl Controller {
             for previous in joined.previous {
                 if matches!(previous.as_ref(), Object::Shape(_)) {
                     let previous_id = previous.id();
+                    let previous_index = self
+                        .session()
+                        .order_positions
+                        .get(&previous_id)
+                        .copied()
+                        .or_else(|| self.page().order.iter().position(|v| *v == previous_id))
+                        .unwrap_or(0);
                     changes.push(Change::Object {
                         page,
                         id: previous_id,
                         before: Some(previous),
                         after: None,
-                        index: self.session().order_positions[&previous_id],
+                        index: previous_index,
                     });
                 }
             }
@@ -725,6 +736,9 @@ impl Controller {
         let ids = self.with_derived_sources(ids);
         let page = self.page();
         let mut changes = vec![];
+        // Track cumulative z-order shift from earlier removals and multi-fragment splits
+        // so every surviving fragment stays in its original stroke's z-order slot.
+        let mut shift: isize = 0;
         for (index, id) in self.ordered_selection(&ids) {
             if let Some(before) = page.objects.get(&id) {
                 changes.push(Change::Object {
@@ -734,17 +748,21 @@ impl Controller {
                     after: None,
                     index,
                 });
-                if let Some(parts) = fragments.get(&id) {
+                let inserted_count = if let Some(parts) = fragments.get(&id) {
                     for (offset, part) in parts.iter().enumerate() {
                         changes.push(Change::Object {
                             page: page.id,
                             id: part.id,
                             before: None,
                             after: Some(Arc::new(Object::Stroke(part.clone()))),
-                            index: index + offset,
+                            index: (index as isize + shift + offset as isize).max(0) as usize,
                         });
                     }
-                }
+                    parts.len() as isize
+                } else {
+                    0
+                };
+                shift += inserted_count - 1;
             }
         }
         self.commit("Erase segments", changes);

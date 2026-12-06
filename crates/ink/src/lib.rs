@@ -40,7 +40,11 @@ impl StrokeBuilder {
         let stabilization = self.style.stabilization.clamp(0., 0.9);
         let alpha = (1. - stabilization * 0.9 / (1. + velocity * 1.5)).clamp(0.12, 1.);
         let filtered = previous.lerp(position, alpha);
-        self.pressure += (p.pressure - self.pressure) * 0.65;
+        if prev.is_none() {
+            self.pressure = p.pressure;
+        } else {
+            self.pressure += (p.pressure - self.pressure) * 0.65;
+        }
         let radius = radius(&self.style, self.pressure, p.tilt_x, p.tilt_y);
         if let Some(last) = self.path.last().copied() {
             let distance = last.position.distance(filtered);
@@ -163,29 +167,33 @@ pub fn rebuild(stroke: &mut InkStroke) {
     for p in stroke.raw.iter() {
         builder.push(p)
     }
-    if let Some(s) = builder.finish() {
-        if let Some(fragment) = &mut stroke.fragment_path {
-            // Repeated cuts retain the whole original centerline. A long fragment
-            // must not scan that centerline for every point during a width edit.
-            let mut nearest = (fragment.len() >= 128 && s.path.len() >= 128)
-                .then(|| s.path.iter().enumerate().collect::<Vec<_>>());
-            if let Some(points) = &mut nearest {
-                build_nearest_tree(points, 0);
-            }
-            for point in fragment {
-                if let Some(points) = &nearest {
-                    point.radius = nearest_radius(points, point.position);
-                } else if let Some(nearest) = s.path.iter().min_by(|a, b| {
-                    a.position
-                        .distance(point.position)
-                        .total_cmp(&b.position.distance(point.position))
-                }) {
-                    point.radius = nearest.radius;
-                }
+    if builder.raw.is_empty() {
+        return;
+    }
+    let finished = builder.finished_path();
+    if let Some(fragment) = &mut stroke.fragment_path {
+        // Repeated cuts retain the whole original centerline. A long fragment
+        // must not scan that centerline for every point during a width edit.
+        let mut nearest = (fragment.len().saturating_mul(finished.len()) >= 16_384)
+            .then(|| finished.iter().copied().enumerate().collect::<Vec<_>>());
+        if let Some(points) = &mut nearest {
+            build_nearest_tree(points, 0);
+        }
+        for point in fragment {
+            if let Some(points) = &nearest {
+                point.radius = nearest_radius(points, point.position);
+            } else if let Some(nearest) = finished.iter().min_by(|a, b| {
+                let da = (a.position.x - point.position.x).powi(2)
+                    + (a.position.y - point.position.y).powi(2);
+                let db = (b.position.x - point.position.x).powi(2)
+                    + (b.position.y - point.position.y).powi(2);
+                da.total_cmp(&db)
+            }) {
+                point.radius = nearest.radius;
             }
         }
-        stroke.path = s.path;
     }
+    stroke.path = Arc::new(PathSamples::from_slice(&finished));
     stroke.refined_path = None;
     stroke.refinement_enabled = false;
 }
@@ -471,12 +479,20 @@ fn round_outline_into(path: &[PathPoint], left: &mut Vec<Point>, right: &mut Vec
     let next = path[1].position;
     let (ux, uy) = unit_direction(start.position, next);
     push_semicircle_cap(start.position, start.radius, -uy, ux, right);
+    // Shift by a local origin in f64 to avoid catastrophic cancellation far from (0, 0).
+    let origin = right[0];
     let area = right
         .iter()
         .zip(right.iter().cycle().skip(1))
         .take(right.len())
-        .map(|(a, b)| a.x * b.y - b.x * a.y)
-        .sum::<f32>();
+        .map(|(a, b)| {
+            let ax = (a.x - origin.x) as f64;
+            let ay = (a.y - origin.y) as f64;
+            let bx = (b.x - origin.x) as f64;
+            let by = (b.y - origin.y) as f64;
+            ax * by - bx * ay
+        })
+        .sum::<f64>();
     if area < 0. {
         right.reverse();
     }
@@ -499,25 +515,115 @@ pub fn segment_distance(p: Point, a: Point, b: Point) -> f32 {
     let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / d;
     p.distance(a.lerp(b, t.clamp(0., 1.)))
 }
-pub fn hit_stroke(stroke: &InkStroke, p: Point, radius: f32) -> bool {
+fn is_isotropic(t: Transform) -> bool {
+    let sx2 = t.a * t.a + t.b * t.b;
+    let sy2 = t.c * t.c + t.d * t.d;
+    let dot = t.a * t.c + t.b * t.d;
+    (sx2 - sy2).abs() <= 1e-4 * sx2.max(sy2).max(1.) && dot.abs() <= 1e-4 * sx2.max(sy2).max(1.)
+}
+
+/// Exact directional radius of a local disk `radius` mapped through affine transform `t`
+/// along the document-space vector `(dx, dy)`.
+fn directional_brush_radius(t: Transform, local_radius: f32, dx: f32, dy: f32) -> f32 {
+    let dist = dx.hypot(dy);
+    if dist < 1e-8 {
+        return local_radius * t.a.hypot(t.b).max(t.c.hypot(t.d));
+    }
+    let nx = dx / dist;
+    let ny = dy / dist;
+    local_radius * (t.a * nx + t.b * ny).hypot(t.c * nx + t.d * ny)
+}
+
+fn closest_on_segment(p: Point, a: Point, b: Point) -> Point {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let d = dx * dx + dy * dy;
+    if d < 1e-8 {
+        return a;
+    }
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / d;
+    a.lerp(b, t.clamp(0., 1.))
+}
+
+fn doc_point_hits_segment(
+    p: Point,
+    a: Point,
+    b: Point,
+    ra: f32,
+    rb: f32,
+    r_doc: f32,
+    t: Transform,
+) -> bool {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    let u = if len2 < 1e-8 {
+        0.
+    } else {
+        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0., 1.)
+    };
+    let q = a.lerp(b, u);
+    let local_r = ra + (rb - ra) * u;
+    let vx = p.x - q.x;
+    let vy = p.y - q.y;
+    let dist = vx.hypot(vy);
+    if dist <= r_doc + directional_brush_radius(t, local_r, vx, vy) {
+        return true;
+    }
+    if ra != rb {
+        for (end, er) in [(a, ra), (b, rb)] {
+            let ex = p.x - end.x;
+            let ey = p.y - end.y;
+            if ex.hypot(ey) <= r_doc + directional_brush_radius(t, er, ex, ey) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn hit_stroke(stroke: &InkStroke, p_doc: Point, radius: f32) -> bool {
     let Some(inv) = stroke.transform.inverse() else {
         return false;
     };
-    let p = inv.apply(p);
-    let r = radius / stroke.transform.scale().max(0.001);
     let path = stroke.display_path();
+    if path.is_empty() {
+        return false;
+    }
+    if is_isotropic(stroke.transform) {
+        let p = inv.apply(p_doc);
+        let r = radius / stroke.transform.scale().max(0.001);
+        if path.len() == 1 {
+            return p.distance(path[0].position) <= r + path[0].radius;
+        }
+        return path.windows(2).any(|v| {
+            let reach = r + v[0].radius.max(v[1].radius);
+            let a = v[0].position;
+            let b = v[1].position;
+            p.x >= a.x.min(b.x) - reach
+                && p.x <= a.x.max(b.x) + reach
+                && p.y >= a.y.min(b.y) - reach
+                && p.y <= a.y.max(b.y) + reach
+                && hit_tapered_point(p, a, b, v[0].radius, v[1].radius, r)
+        });
+    }
+    let t = stroke.transform;
+    let max_scale = t.a.hypot(t.b).max(t.c.hypot(t.d));
     if path.len() == 1 {
-        return p.distance(path[0].position) <= r + path[0].radius;
+        let c = t.apply(path[0].position);
+        let dx = p_doc.x - c.x;
+        let dy = p_doc.y - c.y;
+        return dx.hypot(dy) <= radius + directional_brush_radius(t, path[0].radius, dx, dy);
     }
     path.windows(2).any(|v| {
-        let radius = r + v[0].radius.max(v[1].radius);
-        let a = v[0].position;
-        let b = v[1].position;
-        p.x >= a.x.min(b.x) - radius
-            && p.x <= a.x.max(b.x) + radius
-            && p.y >= a.y.min(b.y) - radius
-            && p.y <= a.y.max(b.y) + radius
-            && hit_tapered_point(p, a, b, v[0].radius, v[1].radius, r)
+        let a = t.apply(v[0].position);
+        let b = t.apply(v[1].position);
+        let reach = radius + v[0].radius.max(v[1].radius) * max_scale;
+        p_doc.x >= a.x.min(b.x) - reach
+            && p_doc.x <= a.x.max(b.x) + reach
+            && p_doc.y >= a.y.min(b.y) - reach
+            && p_doc.y <= a.y.max(b.y) + reach
+            && doc_point_hits_segment(p_doc, a, b, v[0].radius, v[1].radius, radius, t)
     })
 }
 /// Minimize distance minus the interpolated brush radius, rather than using
@@ -544,57 +650,116 @@ fn hit_tapered_point(p: Point, a: Point, b: Point, ra: f32, rb: f32, r: f32) -> 
     let t = ((along + offset) / length).clamp(0., 1.);
     (px - dx * t).hypot(py - dy * t) <= r as f64 + ra as f64 + change * t
 }
-pub fn swept_hit(stroke: &InkStroke, a: Point, b: Point, r: f32) -> bool {
+pub fn swept_hit(stroke: &InkStroke, a_doc: Point, b_doc: Point, r_doc: f32) -> bool {
     let bounds = stroke.bounds();
-    if !bounds.intersects(Rect::from_points([a, b]).expand(r)) {
+    let doc_sweep = Rect::from_points([a_doc, b_doc]).expand(r_doc);
+    if !bounds.intersects(doc_sweep) {
         return false;
     }
     let Some(inv) = stroke.transform.inverse() else {
         return false;
     };
-    let a = inv.apply(a);
-    let b = inv.apply(b);
-    let r = r / stroke.transform.scale().max(0.001);
     let path = stroke.display_path();
-    if path.len() == 1 {
-        return segment_distance(path[0].position, a, b) <= r + path[0].radius;
+    if path.is_empty() {
+        return false;
     }
-    let sweep_bounds = Rect::from_points([a, b]).expand(r);
+    if is_isotropic(stroke.transform) {
+        let a = inv.apply(a_doc);
+        let b = inv.apply(b_doc);
+        let r = r_doc / stroke.transform.scale().max(0.001);
+        if path.len() == 1 {
+            return segment_distance(path[0].position, a, b) <= r + path[0].radius;
+        }
+        let sweep_bounds = Rect::from_points([a, b]).expand(r);
+        return path.windows(2).any(|pair| {
+            let c = pair[0].position;
+            let d = pair[1].position;
+            let radius = pair[0].radius.max(pair[1].radius);
+            if !sweep_bounds.intersects(Rect::from_points([c, d]).expand(radius)) {
+                return false;
+            }
+            if pair[0].radius == pair[1].radius {
+                return segment_pair_distance(a, b, c, d) <= r + radius;
+            }
+            segments_cross(a, b, c, d)
+                || segment_distance(c, a, b) <= r + pair[0].radius
+                || segment_distance(d, a, b) <= r + pair[1].radius
+                || hit_tapered_point(a, c, d, pair[0].radius, pair[1].radius, r)
+                || hit_tapered_point(b, c, d, pair[0].radius, pair[1].radius, r)
+        });
+    }
+    let t = stroke.transform;
+    let max_scale = t.a.hypot(t.b).max(t.c.hypot(t.d));
+    if path.len() == 1 {
+        let c = t.apply(path[0].position);
+        let q = closest_on_segment(c, a_doc, b_doc);
+        let dx = q.x - c.x;
+        let dy = q.y - c.y;
+        return dx.hypot(dy) <= r_doc + directional_brush_radius(t, path[0].radius, dx, dy);
+    }
     path.windows(2).any(|pair| {
-        let c = pair[0].position;
-        let d = pair[1].position;
-        let radius = pair[0].radius.max(pair[1].radius);
-        if !sweep_bounds.intersects(Rect::from_points([c, d]).expand(radius)) {
+        let c = t.apply(pair[0].position);
+        let d = t.apply(pair[1].position);
+        let max_r = pair[0].radius.max(pair[1].radius) * max_scale;
+        if !doc_sweep.intersects(Rect::from_points([c, d]).expand(max_r)) {
             return false;
         }
-        if pair[0].radius == pair[1].radius {
-            return segment_pair_distance(a, b, c, d) <= r + radius;
+        if segments_cross(a_doc, b_doc, c, d) {
+            return true;
         }
-        // If neither centerline crosses, the minimum separation of two convex
-        // swept brushes is attained at an endpoint or a tangent side parallel
-        // to the sweep (whose endpoints have the same separation).
-        segments_cross(a, b, c, d)
-            || segment_distance(c, a, b) <= r + pair[0].radius
-            || segment_distance(d, a, b) <= r + pair[1].radius
-            || hit_tapered_point(a, c, d, pair[0].radius, pair[1].radius, r)
-            || hit_tapered_point(b, c, d, pair[0].radius, pair[1].radius, r)
+        let qc = closest_on_segment(c, a_doc, b_doc);
+        let qd = closest_on_segment(d, a_doc, b_doc);
+        (qc.x - c.x).hypot(qc.y - c.y)
+            <= r_doc + directional_brush_radius(t, pair[0].radius, qc.x - c.x, qc.y - c.y)
+            || (qd.x - d.x).hypot(qd.y - d.y)
+                <= r_doc + directional_brush_radius(t, pair[1].radius, qd.x - d.x, qd.y - d.y)
+            || doc_point_hits_segment(a_doc, c, d, pair[0].radius, pair[1].radius, r_doc, t)
+            || doc_point_hits_segment(b_doc, c, d, pair[0].radius, pair[1].radius, r_doc, t)
     })
 }
 /// Whether an eraser of radius `r` sweeping from `a` to `b` touches the
 /// drawn outline of a shape (not its interior).
-pub fn swept_shape_hit(shape: &Shape, a: Point, b: Point, r: f32) -> bool {
+pub fn swept_shape_hit(shape: &Shape, a_doc: Point, b_doc: Point, r_doc: f32) -> bool {
     let Some(inv) = shape.transform.inverse() else {
         return false;
     };
-    let a = inv.apply(a);
-    let b = inv.apply(b);
-    let reach = r / shape.transform.scale().max(0.001) + shape.style.width / 2.;
+    if is_isotropic(shape.transform) {
+        let a = inv.apply(a_doc);
+        let b = inv.apply(b_doc);
+        let reach = r_doc / shape.transform.scale().max(0.001) + shape.style.width / 2.;
+        return match shape.vertices.as_slice() {
+            [] => false,
+            [p] => segment_distance(*p, a, b) <= reach,
+            vertices => vertices
+                .windows(2)
+                .any(|pair| segment_pair_distance(a, b, pair[0], pair[1]) <= reach),
+        };
+    }
+    let t = shape.transform;
+    let half_w = shape.style.width * 0.5;
     match shape.vertices.as_slice() {
         [] => false,
-        [p] => segment_distance(*p, a, b) <= reach,
-        vertices => vertices
-            .windows(2)
-            .any(|pair| segment_pair_distance(a, b, pair[0], pair[1]) <= reach),
+        [p] => {
+            let c = t.apply(*p);
+            let q = closest_on_segment(c, a_doc, b_doc);
+            (q.x - c.x).hypot(q.y - c.y)
+                <= r_doc + directional_brush_radius(t, half_w, q.x - c.x, q.y - c.y)
+        }
+        vertices => vertices.windows(2).any(|pair| {
+            let c = t.apply(pair[0]);
+            let d = t.apply(pair[1]);
+            if segments_cross(a_doc, b_doc, c, d) {
+                return true;
+            }
+            let qc = closest_on_segment(c, a_doc, b_doc);
+            let qd = closest_on_segment(d, a_doc, b_doc);
+            (qc.x - c.x).hypot(qc.y - c.y)
+                <= r_doc + directional_brush_radius(t, half_w, qc.x - c.x, qc.y - c.y)
+                || (qd.x - d.x).hypot(qd.y - d.y)
+                    <= r_doc + directional_brush_radius(t, half_w, qd.x - d.x, qd.y - d.y)
+                || doc_point_hits_segment(a_doc, c, d, half_w, half_w, r_doc, t)
+                || doc_point_hits_segment(b_doc, c, d, half_w, half_w, r_doc, t)
+        }),
     }
 }
 fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
@@ -935,32 +1100,57 @@ pub fn outline_chunk(path: &[PathPoint], start: usize, end: usize) -> Vec<Vec<Po
 
 /// Cut a swept capsule from the visible path. Every resulting object retains
 /// the entire original raw trace and processed path for non-destructive editing.
-pub fn cut_segment(stroke: &InkStroke, a: Point, b: Point, radius: f32) -> Vec<InkStroke> {
-    if !stroke
-        .bounds()
-        .intersects(Rect::from_points([a, b]).expand(radius))
-    {
+pub fn cut_segment(
+    stroke: &InkStroke,
+    a_doc: Point,
+    b_doc: Point,
+    radius_doc: f32,
+) -> Vec<InkStroke> {
+    let doc_sweep = Rect::from_points([a_doc, b_doc]).expand(radius_doc);
+    if !stroke.bounds().intersects(doc_sweep) {
         return vec![stroke.clone()];
     }
     let Some(inv) = stroke.transform.inverse() else {
         return vec![stroke.clone()];
     };
-    let a = inv.apply(a);
-    let b = inv.apply(b);
-    let radius = radius / stroke.transform.scale().max(0.001);
+    let isotropic = is_isotropic(stroke.transform);
+    let t = stroke.transform;
+    let a_local = inv.apply(a_doc);
+    let b_local = inv.apply(b_doc);
+    let local_scale = t.scale().max(0.001);
+    let radius_local = radius_doc / local_scale;
+    let max_inv_scale = inv.a.hypot(inv.b).max(inv.c.hypot(inv.d)).max(0.001);
+    let local_cull_r = if isotropic {
+        radius_local
+    } else {
+        radius_doc * max_inv_scale
+    };
+    let sweep_bounds = Rect::from_points([a_local, b_local]).expand(local_cull_r);
     let mut runs: Vec<Vec<PathPoint>> = vec![];
-    // Resample long segments as imported geometry may be sparsely sampled.
+    // Resample only segments whose AABB intersects the eraser sweep so untouched
+    // portions of the stroke never bloat in point count.
     let path = stroke.display_path();
     let mut run = Vec::with_capacity(path.len().min(4096));
     let mut removed = false;
-    let sweep_bounds = Rect::from_points([a, b]).expand(radius);
-    let mut consume = |p: PathPoint| {
-        if p.position.x >= sweep_bounds.min.x - p.radius
-            && p.position.x <= sweep_bounds.max.x + p.radius
-            && p.position.y >= sweep_bounds.min.y - p.radius
-            && p.position.y <= sweep_bounds.max.y + p.radius
-            && segment_distance(p.position, a, b) <= radius + p.radius
+    let hits = |p: PathPoint| -> bool {
+        if p.position.x < sweep_bounds.min.x - p.radius
+            || p.position.x > sweep_bounds.max.x + p.radius
+            || p.position.y < sweep_bounds.min.y - p.radius
+            || p.position.y > sweep_bounds.max.y + p.radius
         {
+            return false;
+        }
+        if isotropic {
+            segment_distance(p.position, a_local, b_local) <= radius_local + p.radius
+        } else {
+            let c = t.apply(p.position);
+            let q = closest_on_segment(c, a_doc, b_doc);
+            (q.x - c.x).hypot(q.y - c.y)
+                <= radius_doc + directional_brush_radius(t, p.radius, q.x - c.x, q.y - c.y)
+        }
+    };
+    let mut consume = |p: PathPoint| {
+        if hits(p) {
             removed = true;
             if !run.is_empty() {
                 runs.push(std::mem::take(&mut run));
@@ -973,14 +1163,22 @@ pub fn cut_segment(stroke: &InkStroke, a: Point, b: Point, radius: f32) -> Vec<I
         consume(p);
     }
     for pair in path.windows(2) {
-        let steps = (pair[0].position.distance(pair[1].position) / radius.clamp(0.5, 2.))
+        let seg_r = pair[0].radius.max(pair[1].radius);
+        let seg_bounds = Rect::from_points([pair[0].position, pair[1].position]).expand(seg_r);
+        if !seg_bounds.intersects(sweep_bounds) {
+            consume(pair[1]);
+            continue;
+        }
+        let min_r = pair[0].radius.min(pair[1].radius);
+        let step_size = ((local_cull_r + min_r) * 0.5).clamp(0.05, 2.0);
+        let steps = (pair[0].position.distance(pair[1].position) / step_size)
             .ceil()
             .clamp(1., 10000.) as usize;
         for i in 1..=steps {
-            let t = i as f32 / steps as f32;
+            let u = i as f32 / steps as f32;
             consume(PathPoint {
-                position: pair[0].position.lerp(pair[1].position, t),
-                radius: pair[0].radius + (pair[1].radius - pair[0].radius) * t,
+                position: pair[0].position.lerp(pair[1].position, u),
+                radius: pair[0].radius + (pair[1].radius - pair[0].radius) * u,
             });
         }
     }

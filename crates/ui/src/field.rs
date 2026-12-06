@@ -130,6 +130,11 @@ impl Entity<Field> {
                 let size = inline.text.font_size * zoom;
                 let mut style =
                     TextStyle::new(size, if inline.text.bold { 700. } else { 400. }).lh(size * 1.4);
+                if !inline.text.font_family.is_empty() && inline.text.font_family != "sans-serif" {
+                    style = style.family(rune::Family::Named(crate::compat::intern_family(
+                        inline.text.font_family.clone(),
+                    )));
+                }
                 if inline.text.italic {
                     style = style.italic();
                 }

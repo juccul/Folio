@@ -382,6 +382,7 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) {
         if self.tool_wheel.take().is_some() {
+            self.focus.focus(window);
             cx.notify();
             return;
         }
@@ -391,7 +392,6 @@ impl NotesView {
         self.finish_inline_text(window, cx);
         self.controller.finish();
         self.dismiss_popovers();
-        let scale = self.controller.settings.ui_scale;
         let inside = self.canvas_bounds.is_some_and(|b| b.contains(&pointer));
         let at = if inside {
             pointer
@@ -400,7 +400,7 @@ impl NotesView {
         };
         let tools = self.wheel_tools();
         let layout = WheelLayout::for_count(tools.len());
-        let center = placement(at, window.viewport_size(), scale, layout.radius);
+        let center = placement(at, window.viewport_size(), 1., layout.radius);
         self.tool_wheel = Some(ToolWheel {
             center,
             aimed: None,
@@ -441,7 +441,6 @@ impl NotesView {
     /// Track the pointer or hovering pen to highlight the tool it points
     /// at; only a press chooses.
     fn aim_tool_wheel(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let scale = self.controller.settings.ui_scale;
         let count = self.wheel_tools().len();
         let Some(wheel) = &mut self.tool_wheel else {
             return;
@@ -450,7 +449,7 @@ impl NotesView {
             f32::from(at.x - wheel.center.x),
             f32::from(at.y - wheel.center.y),
         );
-        let aimed = aim(offset, scale, count);
+        let aimed = aim(offset, 1., count);
         let previous = (wheel.aimed, wheel.pointing);
         wheel.aimed = aimed.map(|(slot, _)| slot);
         wheel.pointing = aimed.map(|_| pointing(offset));
@@ -475,7 +474,7 @@ impl NotesView {
             return tool_wheel_layer().into_any_element();
         };
         let theme = Theme::new(&self.controller.settings);
-        let scale = self.controller.settings.ui_scale;
+        let scale = 1_f32;
         let tools = self.wheel_tools();
         let count = tools.len();
         let layout = WheelLayout::for_count(count);
@@ -744,6 +743,7 @@ impl NotesView {
                         }
                         _ => {
                             this.tool_wheel = None;
+                            this.focus.focus(window);
                             cx.notify();
                         }
                     }
@@ -751,8 +751,9 @@ impl NotesView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.tool_wheel = None;
+                    this.focus.focus(window);
                     cx.stop_propagation();
                     cx.notify();
                 }),

@@ -144,7 +144,7 @@ fn tiles(
     }
     let (x0, x1) = ((region.min.x / cell).floor() as i64, (region.max.x / cell).ceil() as i64);
     let (y0, y1) = ((region.min.y / cell).floor() as i64, (region.max.y / cell).ceil() as i64);
-    if (x1 - x0).saturating_mul(y1 - y0) > 4096 {
+    if x1.saturating_sub(x0).saturating_mul(y1.saturating_sub(y0)) > 4096 {
         return None;
     }
     let centre = region.center();

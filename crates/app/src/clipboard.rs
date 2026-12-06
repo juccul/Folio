@@ -79,6 +79,8 @@ impl Controller {
             });
         }
         self.commit("Paste objects", changes);
+        let hidden = self.page().hidden_sources();
+        ids.retain(|id| !hidden.contains(id));
         self.session_mut().selection = ids;
         self.borrow_lasso();
     }
@@ -103,7 +105,9 @@ impl Controller {
             return;
         }
         if let Some(data) = text
-            .strip_prefix("FOLIO-OBJECTS-V2\n")
+            .strip_prefix("FOLIO-OBJECTS-V2\r\n")
+            .or_else(|| text.strip_prefix("FOLIO-OBJECTS-V2\n"))
+            .or_else(|| text.strip_prefix("FOLIO-OBJECTS-V1\r\n"))
             .or_else(|| text.strip_prefix("FOLIO-OBJECTS-V1\n"))
         {
             match serde_json::from_str::<Vec<Object>>(data) {

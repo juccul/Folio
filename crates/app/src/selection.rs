@@ -143,9 +143,13 @@ impl Controller {
         self.commit(label, changes);
     }
     pub fn delete_selection(&mut self) {
+        if self.read_only() {
+            return;
+        }
         let ids = self.session().selection.clone();
         self.delete_ids(&ids, "Delete selection");
         self.session_mut().selection.clear();
+        self.end_temporary_selection();
     }
     pub fn transform_selection(&mut self, t: Transform, label: &str) {
         if t == Transform::default() {
@@ -232,6 +236,17 @@ impl Controller {
     /// kept part stays where it is on the page at the same scale; the frame
     /// shrinks or grows around it.
     pub fn crop_selection(&mut self, crop: Option<Rect>) {
+        if let Some(c) = crop
+            && (![c.min.x, c.min.y, c.max.x, c.max.y].iter().all(|v| v.is_finite())
+                || c.min.x < 0.
+                || c.min.y < 0.
+                || c.max.x > 1.
+                || c.max.y > 1.
+                || c.width() <= 0.
+                || c.height() <= 0.)
+        {
+            return;
+        }
         let crop = crop.filter(|c| *c != Rect::new(0., 0., 1., 1.));
         let changes = self.object_changes(&self.session().selection, |object| {
             let mut object = object.clone();

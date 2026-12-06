@@ -36,6 +36,7 @@ impl Controller {
             self.equation_live_wait = Some((id, latex.clone()));
             if let Err(error) = self.update_math_expression(id, latex) {
                 self.equation_pending = false;
+                self.equation_live_wait = None;
                 self.equation_result = Some(Err(error));
             }
             return;

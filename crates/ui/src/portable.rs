@@ -68,6 +68,7 @@ impl NotesView {
             cx.notify();
             return;
         }
+        self.commit_inline_text(cx);
         match self.controller.flush().and_then(|_| Controller::open(path)) {
             Ok(controller) => {
                 self.controller = controller;
@@ -77,6 +78,19 @@ impl NotesView {
                 self.sort_by_name = self.controller.settings.workspace.sort_by_name;
                 self.sort_reverse = self.controller.settings.workspace.sort_reverse;
                 self.clear_math_inputs(window);
+                self.inline_text = None;
+                self.find = None;
+                self.dismiss_popovers();
+                self.document_menu = None;
+                self.folder_menu = None;
+                self.canvas_menu = None;
+                self.font_menu = None;
+                self.tool_menu = None;
+                self.tool_wheel = None;
+                self.tab_drag = None;
+                self.folder_drag = None;
+                self.notebook_setup = None;
+                self.color_picker = None;
                 self.region_selection = None;
                 self.modal = None;
                 self.settings_open = false;

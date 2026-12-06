@@ -318,16 +318,6 @@ pub(crate) fn decode_command_ref(value: ValueRef<'_>) -> Result<Command> {
     }
 }
 
-pub(crate) fn decode_command_value(value: Value) -> Result<Command> {
-    match value {
-        Value::Text(text) => Ok(serde_json::from_str(&text)?),
-        Value::Blob(bytes) => decode_command_blob(&bytes),
-        other => Err(Error::Invalid(format!(
-            "Unsupported history record type: {:?}",
-            other.data_type()
-        ))),
-    }
-}
 
 fn decode_command_blob(data: &[u8]) -> Result<Command> {
     let mut pos = 0;

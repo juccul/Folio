@@ -669,7 +669,16 @@ fn percentile_sorted(sorted: &[f32], q: f32) -> f32 {
 /// Split a very long / dense cursive line at natural horizontal word gaps so resampling stays
 /// near the training step (`0.08`) and small cursive loops are never polygonalized away.
 fn split_dense_line(strokes: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<Vec<[f32; 2]>>>> {
-    let valid: Vec<Vec<[f32; 2]>> = strokes.iter().filter(|s| !s.is_empty()).cloned().collect();
+    let valid: Vec<Vec<[f32; 2]>> = strokes
+        .iter()
+        .map(|s| {
+            s.iter()
+                .copied()
+                .filter(|p| p[0].is_finite() && p[1].is_finite())
+                .collect::<Vec<_>>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
     if valid.len() < 2 {
         return None;
     }
@@ -759,7 +768,16 @@ fn split_dense_line(strokes: &[Vec<[f32; 2]>]) -> Option<Vec<Vec<Vec<[f32; 2]>>>
 }
 
 pub fn line_strokes_to_features(strokes: &[Vec<[f32; 2]>]) -> (Vec<f32>, usize, usize) {
-    let valid: Vec<Vec<[f32; 2]>> = strokes.iter().filter(|s| !s.is_empty()).cloned().collect();
+    let valid: Vec<Vec<[f32; 2]>> = strokes
+        .iter()
+        .map(|s| {
+            s.iter()
+                .copied()
+                .filter(|p| p[0].is_finite() && p[1].is_finite())
+                .collect::<Vec<_>>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
     if valid.is_empty() {
         return (vec![0.0; 4 * FEATURE_DIM], 4, 4);
     }
@@ -891,24 +909,24 @@ fn ctc_beam_decode(
     let mut lp_t = vec![0.0_f32; v];
     let mut top_idx: Vec<(usize, f32)> = Vec::with_capacity(v);
 
+    let inv_temp = 1.0 / temperature;
+    let mut next_beams: HashMap<String, (f32, f32, f32)> = HashMap::with_capacity(beam_width * 4);
     for t in 0..t_len {
         let row = &logits[t * v..(t + 1) * v];
         let mut max_v = f32::NEG_INFINITY;
         for &val in row {
-            let scaled = val / temperature;
+            let scaled = val * inv_temp;
             if scaled > max_v {
                 max_v = scaled;
             }
         }
         let mut sum_exp = 0.0_f32;
         for i in 0..v {
-            let e = (row[i] / temperature - max_v).exp();
-            lp_t[i] = e;
-            sum_exp += e;
+            sum_exp += (row[i] * inv_temp - max_v).exp();
         }
         let log_z = max_v + sum_exp.max(1e-12).ln();
         for i in 0..v {
-            lp_t[i] = row[i] / temperature - log_z;
+            lp_t[i] = row[i] * inv_temp - log_z;
         }
 
         let p_blank_t = lp_t[0];
@@ -929,8 +947,19 @@ fn ctc_beam_decode(
         top_idx.sort_by(|a, b| b.1.total_cmp(&a.1));
         top_idx.truncate(8);
 
-        let mut next_beams: HashMap<String, (f32, f32, f32)> = HashMap::with_capacity(beam_width * 4);
-        let acc = |map: &mut HashMap<String, (f32, f32, f32)>, pref: String, pb: f32, pnb: f32, lms: f32| {
+        next_beams.clear();
+        let acc_ref = |map: &mut HashMap<String, (f32, f32, f32)>, pref: &str, pb: f32, pnb: f32, lms: f32| {
+            if let Some(cur) = map.get_mut(pref) {
+                cur.0 = logsumexp2(cur.0, pb);
+                cur.1 = logsumexp2(cur.1, pnb);
+                if lms > cur.2 {
+                    cur.2 = lms;
+                }
+            } else {
+                map.insert(pref.to_owned(), (pb, pnb, lms));
+            }
+        };
+        let acc_owned = |map: &mut HashMap<String, (f32, f32, f32)>, pref: String, pb: f32, pnb: f32, lms: f32| {
             map.entry(pref)
                 .and_modify(|cur| {
                     cur.0 = logsumexp2(cur.0, pb);
@@ -944,7 +973,7 @@ fn ctc_beam_decode(
 
         for (pref, &(pb, pnb, lms)) in &beams {
             let p_tot = logsumexp2(pb, pnb);
-            acc(&mut next_beams, pref.clone(), p_tot + p_blank_t, f32::NEG_INFINITY, lms);
+            acc_ref(&mut next_beams, pref, p_tot + p_blank_t, f32::NEG_INFINITY, lms);
 
             let last_ch = pref.chars().last();
             for &(cid, c_lp) in &top_idx {
@@ -954,14 +983,16 @@ fn ctc_beam_decode(
                     continue;
                 }
                 if ch == last_ch && ch.is_some() {
-                    acc(&mut next_beams, pref.clone(), f32::NEG_INFINITY, pnb + c_lp, lms);
+                    acc_ref(&mut next_beams, pref, f32::NEG_INFINITY, pnb + c_lp, lms);
                     if pb > f32::NEG_INFINITY {
-                        let mut np = pref.clone();
+                        let mut np = String::with_capacity(pref.len() + ch_str.len());
+                        np.push_str(pref);
                         np.push_str(ch_str);
-                        acc(&mut next_beams, np, f32::NEG_INFINITY, pb + c_lp, lms);
+                        acc_owned(&mut next_beams, np, f32::NEG_INFINITY, pb + c_lp, lms);
                     }
                 } else {
-                    let mut np = pref.clone();
+                    let mut np = String::with_capacity(pref.len() + ch_str.len());
+                    np.push_str(pref);
                     np.push_str(ch_str);
                     let mut new_lms = lms;
                     if let Some(lm) = lm
@@ -972,19 +1003,20 @@ fn ctc_beam_decode(
                         let (prev_w, last_w) = extract_last_two_words(pref);
                         new_lms = lms + lm_weight * lm.score_word(last_w, prev_w);
                     }
-                    acc(&mut next_beams, np, f32::NEG_INFINITY, p_tot + c_lp, new_lms);
+                    acc_owned(&mut next_beams, np, f32::NEG_INFINITY, p_tot + c_lp, new_lms);
                 }
             }
         }
 
-        let mut ranked: Vec<(String, (f32, f32, f32))> = next_beams.into_iter().collect();
+        let mut ranked: Vec<(String, (f32, f32, f32))> = next_beams.drain().collect();
         ranked.sort_by(|a, b| {
             let sa = logsumexp2(a.1.0, a.1.1) + a.1.2;
             let sb = logsumexp2(b.1.0, b.1.1) + b.1.2;
             sb.total_cmp(&sa)
         });
         ranked.truncate(beam_width);
-        beams = ranked.into_iter().collect();
+        beams.clear();
+        beams.extend(ranked);
     }
 
     let mut best_pref = String::new();
@@ -1127,6 +1159,11 @@ fn ctc_viterbi_word_spans(
     }
 
     let last_off = (t_len - 1) * s_len;
+    let best_end = dp[last_off + s_len - 1].max(dp[last_off + s_len - 2]);
+    if !best_end.is_finite() {
+        // Alignment is unreachable in t_len frames; let caller keep beam_text intact.
+        return Vec::new();
+    }
     let mut cur = if dp[last_off + s_len - 1] >= dp[last_off + s_len - 2] {
         s_len - 1
     } else {
@@ -1239,27 +1276,25 @@ fn rescore_oov_words(
     }
 
     // Calibrated log-probabilities for CTC forward scoring (softens overconfident CTC spikes).
-    let temp = 1.80_f32;
+    let inv_temp = 1.0 / 1.80_f32;
     let mut lp = vec![0.0_f32; t_len * v];
     for t in 0..t_len {
         let src = &logits[t * v..(t + 1) * v];
         let dst = &mut lp[t * v..(t + 1) * v];
         let mut max_v = f32::NEG_INFINITY;
         for &val in src {
-            let s = val / temp;
+            let s = val * inv_temp;
             if s > max_v {
                 max_v = s;
             }
         }
         let mut sum_e = 0.0_f32;
         for i in 0..v {
-            let e = (src[i] / temp - max_v).exp();
-            dst[i] = e;
-            sum_e += e;
+            sum_e += (src[i] * inv_temp - max_v).exp();
         }
         let log_z = max_v + sum_e.max(1e-12).ln();
         for i in 0..v {
-            dst[i] = src[i] / temp - log_z;
+            dst[i] = src[i] * inv_temp - log_z;
         }
     }
 
@@ -1533,7 +1568,11 @@ impl HtrModel {
             return Err(format!("Expected htr_conformer_v2 model, got {}", frec.header.kind));
         }
         let d = frec.header.config.d_model;
-        let hd = d / frec.header.config.nhead;
+        let nhead = frec.header.config.nhead;
+        if nhead == 0 || d == 0 || d % nhead != 0 {
+            return Err(format!("Invalid HTR model dimensions: d_model={d}, nhead={nhead}"));
+        }
+        let hd = d / nhead;
         let rope = RopeTable::new(hd, 2048);
         let mut char_to_id = HashMap::with_capacity(frec.header.vocab.len());
         for (idx, s) in frec.header.vocab.iter().enumerate() {

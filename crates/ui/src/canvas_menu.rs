@@ -39,6 +39,9 @@ impl NotesView {
                 let available = !content.text().is_empty() || content.image().is_some();
                 if let Some(menu) = &mut this.canvas_menu {
                     menu.can_paste = available;
+                    if available && this.controller.session().selection.is_empty() {
+                        this.menu_focus = Some("canvas-paste".into());
+                    }
                 }
             });
         }
@@ -48,14 +51,13 @@ impl NotesView {
             can_paste,
         });
         self.focus.focus(window);
-        self.menu_focus = Some(
-            if self.controller.session().selection.is_empty() {
-                "canvas-paste"
-            } else {
-                "canvas-copy"
-            }
-            .into(),
-        );
+        self.menu_focus = if !self.controller.session().selection.is_empty() {
+            Some("canvas-copy".into())
+        } else if !self.controller.page().objects.is_empty() {
+            Some("canvas-select-all".into())
+        } else {
+            None
+        };
         cx.stop_propagation();
         cx.notify();
     }
@@ -67,9 +69,8 @@ impl NotesView {
         let menu = self.canvas_menu.unwrap();
         let theme = Theme::new(&self.controller.settings);
         let size = window.viewport_size();
-        let scale = self.controller.settings.ui_scale;
-        let width = 224. * scale;
-        let height = (5. * 42. + 14.) * scale;
+        let width = 224.;
+        let height = 5. * 42. + 14.;
         let at = (f32::from(menu.at.x), f32::from(menu.at.y));
         let left = at.0.clamp(8., (f32::from(size.width) - width - 8.).max(8.));
         let top = at.1.clamp(8., (f32::from(size.height) - height - 8.).max(8.));

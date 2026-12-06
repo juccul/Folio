@@ -51,23 +51,12 @@ pub fn selection_loop_with_scale(points: &[Point], scale: f32) -> Option<Vec<Poi
     {
         return None;
     }
-    let area = path
-        .iter()
-        .zip(path.iter().cycle().skip(1))
-        .take(path.len())
-        .map(|(a, b)| a.x * b.y - b.x * a.y)
-        .sum::<f32>()
-        .abs()
-        * 0.5;
-    if area < bounds.width() * bounds.height() * 0.35 {
-        return None;
-    }
-    // Trim an overrun to its first return near the beginning. Otherwise an
-    // overdrawn oval produces a doubled wedge and even/odd containment cancels it.
+    // Trim an overrun to its first return near the beginning before measuring area,
+    // so an overdrawn oval does not double-count area or produce a cancelling wedge.
     let mut end = path.len() - 1;
     if signed_turn.abs() > TAU * 1.02 {
         let mut best = f32::INFINITY;
-        for (i, &p) in path.iter().enumerate().skip(path.len() * 3 / 4) {
+        for (i, &p) in path.iter().enumerate().skip(path.len() / 2) {
             let distance = p.distance(path[0]);
             if distance < best {
                 best = distance;
@@ -75,7 +64,26 @@ pub fn selection_loop_with_scale(points: &[Point], scale: f32) -> Option<Vec<Poi
             }
         }
     }
-    let mut polygon = path[..=end].to_vec();
+    let trimmed = &path[..=end];
+    let origin = trimmed[0];
+    let area = (trimmed
+        .iter()
+        .zip(trimmed.iter().cycle().skip(1))
+        .take(trimmed.len())
+        .map(|(a, b)| {
+            let ax = (a.x - origin.x) as f64;
+            let ay = (a.y - origin.y) as f64;
+            let bx = (b.x - origin.x) as f64;
+            let by = (b.y - origin.y) as f64;
+            ax * by - bx * ay
+        })
+        .sum::<f64>()
+        .abs()
+        * 0.5) as f32;
+    if area < bounds.width() * bounds.height() * 0.35 {
+        return None;
+    }
+    let mut polygon = trimmed.to_vec();
     polygon.push(polygon[0]);
     Some(polygon)
 }
@@ -107,6 +115,8 @@ pub fn encloses(polygon: &[Point], object: &Object) -> bool {
             || polygon
                 .windows(2)
                 .any(|edge| folio_ink::segment_distance(p, edge[0], edge[1]) <= 2.)
+            || (polygon.len() >= 2
+                && folio_ink::segment_distance(p, polygon[polygon.len() - 1], polygon[0]) <= 2.)
     };
     if points.len() == 1 {
         return inside(points[0]);

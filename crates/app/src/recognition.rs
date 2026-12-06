@@ -343,7 +343,9 @@ impl Service {
                                     })?;
                                 let input = child.stdin.take().unwrap();
                                 let stdout = child.stdout.take().unwrap();
-                                *worker_process.lock().unwrap() = Some(child);
+                                *worker_process
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(child);
                                 let (lines_tx, output) = mpsc::sync_channel(1);
                                 std::thread::spawn(move || {
                                     let mut reader = BufReader::new(stdout);
@@ -385,10 +387,11 @@ impl Service {
                             restart = true;
                             let inference_at = Instant::now();
                             let c = client.as_mut().unwrap();
-                            serde_json::to_writer(&mut c.input, &request)
-                                .map_err(|e| e.to_string())?;
+                            let mut payload =
+                                serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+                            payload.push(b'\n');
                             c.input
-                                .write_all(b"\n")
+                                .write_all(&payload)
                                 .and_then(|_| c.input.flush())
                                 .map_err(|e| e.to_string())?;
                             let line = c
@@ -518,7 +521,7 @@ fn normalize_digit_spacing(text: String, sources: &[Arc<Object>]) -> String {
         let Object::Stroke(stroke) = source.as_ref() else {
             return text;
         };
-        if stroke.display_path().is_empty() {
+        if stroke.style.tool == InkTool::Highlighter || stroke.display_path().is_empty() {
             continue;
         }
         let mut valid = true;

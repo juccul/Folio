@@ -18,7 +18,7 @@ pub fn fit(points: &[Point]) -> Option<Fit> {
     let clean = geometry::clean(points)?;
     let bounds = Rect::from_points(clean.iter().copied());
     let scale = bounds.width().hypot(bounds.height());
-    if scale < 16. {
+    if !scale.is_finite() || scale < 16. {
         return None;
     }
     let center = bounds.center();
@@ -57,7 +57,7 @@ pub fn fit_strokes(strokes: &[&[Point]]) -> Option<Fit> {
         .collect::<Option<Vec<_>>>()?;
     let bounds = Rect::from_points(clean.iter().flatten().copied());
     let scale = bounds.width().hypot(bounds.height());
-    if scale < 16. {
+    if !scale.is_finite() || scale < 16. {
         return None;
     }
     let center = bounds.center();

@@ -142,7 +142,9 @@ impl Controller {
         self.finish();
         let mut p = Page::new();
         p.properties = if self.page().properties.pdf.is_none() {
-            self.page().properties.clone()
+            let mut props = self.page().properties.clone();
+            props.bookmark = None;
+            props
         } else {
             PageProperties {
                 paper: self.settings.paper,
@@ -176,6 +178,9 @@ impl Controller {
                 after: None,
             }],
         );
+        if self.session().selection.is_empty() {
+            self.end_temporary_selection();
+        }
     }
     pub fn change_page(&mut self, index: usize) {
         self.finish();
@@ -305,18 +310,24 @@ impl Controller {
         );
     }
     pub fn insert_space(&mut self, at: f32, amount: f32, vertical: bool) {
+        if !at.is_finite() || !amount.is_finite() {
+            return;
+        }
+        let hidden = self.page().hidden_sources();
         let ids = self
             .page()
             .ordered_objects()
             .filter(|o| {
-                if vertical {
-                    o.bounds().min.y >= at
-                } else {
-                    o.bounds().min.x >= at
-                }
+                !hidden.contains(&o.id())
+                    && if vertical {
+                        o.bounds().min.y >= at
+                    } else {
+                        o.bounds().min.x >= at
+                    }
             })
             .map(|o| o.id())
             .collect::<HashSet<_>>();
+        let ids = self.with_derived_sources(&ids);
         let t = if vertical {
             Transform::translate(0., amount)
         } else {

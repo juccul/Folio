@@ -38,6 +38,9 @@ impl Viewport {
     pub const MIN_ZOOM: f32 = 0.25;
     pub const MAX_ZOOM: f32 = 8.;
     pub fn zoom_at(&mut self, factor: f32, anchor: Point) {
+        if !factor.is_finite() || factor <= 0. || !anchor.x.is_finite() || !anchor.y.is_finite() {
+            return;
+        }
         let original = self.to_document(anchor);
         self.zoom = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
         let screen = self.to_screen(original);
@@ -45,6 +48,15 @@ impl Viewport {
         self.pan.y += anchor.y - screen.y;
     }
     pub fn fit(&mut self, page: &PageProperties, width: f32, height: f32) {
+        if !page.width.is_finite()
+            || !page.height.is_finite()
+            || page.width <= 0.
+            || page.height <= 0.
+            || !width.is_finite()
+            || !height.is_finite()
+        {
+            return;
+        }
         self.zoom = ((width - 80.) / page.width)
             .min((height - 64.) / page.height)
             .clamp(Self::MIN_ZOOM, 2.);
@@ -103,17 +115,31 @@ impl PageStack {
             height: y - Self::GAP,
         })
     }
+    pub fn contains(&self, index: usize) -> bool {
+        self.try_frame(index).is_some()
+    }
+    pub fn try_frame(&self, index: usize) -> Option<Rect> {
+        let first = self.pages.first()?.0;
+        let offset = index.checked_sub(first)?;
+        self.pages.get(offset).map(|(_, rect)| *rect)
+    }
     pub fn frame(&self, index: usize) -> Rect {
-        self.pages[index - self.pages[0].0].1
+        self.try_frame(index).expect("page index outside PageStack")
+    }
+    /// Express the same screen transform in a different page's local coordinates,
+    /// returning `None` if either page lies outside this contiguous finite stack.
+    pub fn try_viewport(&self, viewport: Viewport, active: usize, target: usize) -> Option<Viewport> {
+        let from = self.try_frame(active)?.min;
+        let to = self.try_frame(target)?.min;
+        Some(Viewport {
+            pan: viewport.to_screen(Point::new(to.x - from.x, to.y - from.y)),
+            ..viewport
+        })
     }
     /// Express the same screen transform in a different page's local coordinates.
     pub fn viewport(&self, viewport: Viewport, active: usize, target: usize) -> Viewport {
-        let from = self.frame(active).min;
-        let to = self.frame(target).min;
-        Viewport {
-            pan: viewport.to_screen(Point::new(to.x - from.x, to.y - from.y)),
-            ..viewport
-        }
+        self.try_viewport(viewport, active, target)
+            .expect("page index outside PageStack")
     }
     pub fn hit(&self, viewport: Viewport, active: usize, screen: Point) -> Option<usize> {
         let p = viewport.to_document(screen);
@@ -142,8 +168,13 @@ impl PageStack {
             after.0
         }
     }
+    fn is_rotated(rotation: f32) -> bool {
+        let wrapped =
+            (rotation + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        wrapped.abs() > 0.0001
+    }
     pub fn clamp_vertical(&self, viewport: &mut Viewport, active: usize, height: f32) {
-        if viewport.rotation.abs() > 0.0001 {
+        if Self::is_rotated(viewport.rotation) {
             return;
         }
         let offset = self.frame(active).min.y * viewport.zoom;
@@ -159,7 +190,7 @@ impl PageStack {
         height: f32,
         previous: f32,
     ) {
-        if viewport.rotation.abs() > 0.0001 {
+        if Self::is_rotated(viewport.rotation) {
             return;
         }
         let offset = self.frame(active).min.y * viewport.zoom;
@@ -188,7 +219,7 @@ impl PageStack {
             bounds = bounds.union(extra);
         }
         let origin = self.frame(active).min;
-        if viewport.rotation.abs() > 0.0001 {
+        if Self::is_rotated(viewport.rotation) {
             let local = Rect {
                 min: Point::new(bounds.min.x - origin.x, bounds.min.y - origin.y),
                 max: Point::new(bounds.max.x - origin.x, bounds.max.y - origin.y),
@@ -258,8 +289,14 @@ pub fn clamp_infinite(
         low_y = low_y.min(prev.y);
         high_y = high_y.max(prev.y);
     }
-    viewport.pan.x = viewport.pan.x.clamp(low_x, high_x);
-    viewport.pan.y = viewport.pan.y.clamp(low_y, high_y);
+    if low_x.is_finite() && high_x.is_finite() && viewport.pan.x.is_finite() {
+        let (lo, hi) = (low_x.min(high_x), low_x.max(high_x));
+        viewport.pan.x = viewport.pan.x.clamp(lo, hi);
+    }
+    if low_y.is_finite() && high_y.is_finite() && viewport.pan.y.is_finite() {
+        let (lo, hi) = (low_y.min(high_y), low_y.max(high_y));
+        viewport.pan.y = viewport.pan.y.clamp(lo, hi);
+    }
 }
 /// Uniform-grid broad phase indexed by dense `u32` handles. Oversize objects
 /// use a separate bucket so malformed or enormous geometry cannot create an
@@ -323,9 +360,10 @@ impl SpatialIndex {
                 for x in x0..=x1 {
                     for y in y0..=y1 {
                         if let Some(ids) = self.cells.get_mut(&(x, y)) {
-                            let before = ids.len();
-                            ids.retain(|v| *v != slot);
-                            self.cell_references -= before - ids.len();
+                            if let Some(pos) = ids.iter().position(|&v| v == slot) {
+                                ids.swap_remove(pos);
+                                self.cell_references -= 1;
+                            }
                             if ids.is_empty() {
                                 self.cells.remove(&(x, y));
                             }
@@ -405,8 +443,27 @@ impl SpatialIndex {
         self.entries.reserve(visible_estimate);
         self.slots.reserve(visible_estimate);
         for o in page.objects.values() {
-            if !self.hidden.contains_key(&o.id()) {
-                self.insert(o.id(), o.bounds());
+            let id = o.id();
+            if self.hidden.contains_key(&id) {
+                continue;
+            }
+            let r = o.bounds();
+            if !Self::valid(r) {
+                continue;
+            }
+            let slot = u32::try_from(self.entries.len()).expect("spatial index exceeds u32::MAX");
+            self.entries.push(Some((id, r)));
+            self.slots.insert(id, slot);
+            let (x0, y0, x1, y1) = Self::cells(r);
+            if !Self::bounded((x0, y0, x1, y1)) {
+                self.oversize.push(slot);
+            } else {
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        self.cells.entry((x, y)).or_default().push(slot);
+                        self.cell_references += 1;
+                    }
+                }
             }
         }
         self.entries.shrink_to_fit();
@@ -1043,5 +1100,12 @@ mod page_stack_tests {
         let last = PageStack::new(&pages, 2).unwrap();
         assert_eq!(last.pages.len(), 1);
         assert_eq!(last.frame(2), Rect::new(0., 0., 1000., 500.));
+        assert!(last.try_viewport(Viewport::default(), 0, 2).is_none());
+        assert!(last.try_viewport(Viewport::default(), 2, 2).is_some());
+        let mut vp = Viewport::default();
+        vp.zoom_at(f32::NAN, Point::new(10., 10.));
+        assert_eq!(vp.zoom, 1.);
+        vp.zoom_at(2., Point::new(f32::NAN, 10.));
+        assert_eq!(vp.zoom, 1.);
     }
 }

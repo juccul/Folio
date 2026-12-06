@@ -2,6 +2,7 @@ use super::*;
 impl Controller {
     pub fn set_ink_tool(&mut self, tool: InkTool) {
         if self.style.tool == tool {
+            self.set_tool(Tool::Pen);
             return;
         }
         let mut style = self
@@ -18,11 +19,19 @@ impl Controller {
         self.set_tool(Tool::Pen);
     }
     pub fn save_preset(&mut self) -> Id {
-        let name = format!(
-            "{:?} {}",
-            self.style.tool,
-            self.settings.pen_presets.len() + 1
-        );
+        let mut n = 1usize;
+        let name = loop {
+            let candidate = format!("{:?} {n}", self.style.tool);
+            if !self
+                .settings
+                .pen_presets
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
         self.save_named_preset(name).unwrap_or_else(|error| {
             self.status = error;
             Id::nil()

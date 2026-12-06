@@ -71,11 +71,15 @@ pub fn prepare(
         .parent()
         .and_then(Path::parent)
         .ok_or("Invalid installation directory")?;
-    if exe.file_name().is_none_or(|n| n != "folio.exe")
+    if exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_none_or(|n| !n.eq_ignore_ascii_case("folio.exe"))
         || exe
             .parent()
             .and_then(Path::file_name)
-            .is_none_or(|n| n != "bin")
+            .and_then(|n| n.to_str())
+            .is_none_or(|n| !n.eq_ignore_ascii_case("bin"))
     {
         return Err(
             "Use the complete Folio installer or portable package to enable updates".into(),
@@ -132,6 +136,7 @@ pub fn prepare(
     )
     .map_err(|e| e.to_string())?;
     let mut child = folio_platform::command(job.join("python/pythonw.exe"))
+        .current_dir(&job)
         .arg("-I")
         .arg(job.join("update.py"))
         .arg(job.join("intent.json"))

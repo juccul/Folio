@@ -178,6 +178,9 @@ impl NotesView {
         cx.notify();
     }
     pub(super) fn start_image_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.controller.read_only() {
+            return;
+        }
         let selected = &self.controller.session().selection;
         if selected.len() != 1 {
             self.controller.error = Some("Select one image to crop".into());
@@ -216,7 +219,7 @@ impl NotesView {
             {
                 Err("Image changed; crop it again".to_string())
             }
-            Object::Image(image) if crop.kept == crop.frame => Ok(image.crop),
+            Object::Image(_) if crop.kept == crop.frame => Ok(None),
             Object::Image(image) => crop.crop(image.crop).map(Some),
             _ => Err("Select an image".into()),
         };

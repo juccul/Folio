@@ -159,6 +159,7 @@ struct CachedText {
     key: super::text_render::LayoutKey,
     layout: super::text_render::Layout,
     width: f32,
+    color: u32,
 }
 struct CachedPath {
     object: Arc<Object>,
@@ -1007,6 +1008,7 @@ impl Painter {
         self.graph_palette = Some(graph_palette);
         if self.appearance != Some(canvas_theme) {
             self.colors.clear();
+            self.text_layouts.clear();
             self.appearance = Some(canvas_theme);
         }
         if self.colors.len() > 1024 {
@@ -1359,9 +1361,10 @@ impl Painter {
                         // bright on dark paper.
                         let color = canvas_theme.preview_ink(text.color.rgb());
                         let valid = self.text_layouts.get(&text.id).is_some_and(|cached| {
-                            (Arc::ptr_eq(&cached.object, object)
-                                && cached.width == text.rect.width())
-                                || cached.key.matches(&text)
+                            cached.color == color
+                                && ((Arc::ptr_eq(&cached.object, object)
+                                    && cached.width == text.rect.width())
+                                    || cached.key.matches(&text))
                         });
                         if !valid {
                             let layout = super::text_render::layout(&text, color, window);
@@ -1372,6 +1375,7 @@ impl Painter {
                                     key: super::text_render::LayoutKey::new(&text),
                                     layout,
                                     width: text.rect.width(),
+                                    color,
                                 },
                             );
                         } else if let Some(cached) = self.text_layouts.get_mut(&text.id) {
@@ -1603,7 +1607,7 @@ impl Painter {
                         }
                     }
                     Interaction::Lasso { points } => {
-                        if let Some(path) = line_path(points, 1.2 / viewport.zoom, true) {
+                        if let Some(path) = line_path(points, 1.2, true) {
                             window.paint_path(
                                 path.transformed(coefficients(world)),
                                 rgb(theme.selection()),
@@ -1612,7 +1616,7 @@ impl Painter {
                     }
                     Interaction::Rectangle { start, end } => {
                         let points = rect_points(Rect::from_points([*start, *end]));
-                        if let Some(path) = line_path(&points, 1.2 / viewport.zoom, true) {
+                        if let Some(path) = line_path(&points, 1.2, true) {
                             window.paint_path(
                                 path.transformed(coefficients(world)),
                                 rgb(theme.selection()),

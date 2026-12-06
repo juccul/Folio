@@ -92,8 +92,8 @@ pub fn strokes_to_features(strokes: &[Vec<[f32; 2]>]) -> (Vec<f32>, usize) {
     }
     let w = (x1 - x0).max(1e-4);
     let h = (y1 - y0).max(1e-4);
-    let cx = 0.5 * (x0 + x1);
-    let cy = 0.5 * (y0 + y1);
+    let cx = x0 + 0.5 * (x1 - x0);
+    let cy = y0 + 0.5 * (y1 - y0);
     let scale = h.max(w * 0.16).max(1e-4);
 
     let norm_strokes: Vec<Vec<[f32; 2]>> = valid
@@ -214,7 +214,11 @@ impl MathModel {
             return Err(format!("Expected math_conformer_v2 model, got {}", frec.header.kind));
         }
         let d = frec.header.config.d_model;
-        let hd = d / frec.header.config.nhead;
+        let nhead = frec.header.config.nhead;
+        if nhead == 0 || d == 0 || d % nhead != 0 {
+            return Err(format!("Invalid math model dimensions: d_model={d}, nhead={nhead}"));
+        }
+        let hd = d / nhead;
         let rope = RopeTable::new(hd, 2048);
         let sin_pe = build_sinusoidal_pe(1024, d);
         Ok(Self { frec, rope, sin_pe })
@@ -392,7 +396,9 @@ impl MathModel {
         let mut logits = vec![0.0_f32; vocab_size];
         let mut scores = Vec::with_capacity(s_len.max(max_len));
 
-        for step in 0..max_len {
+        let avx2 = crate::ops::has_avx2_fma();
+        let max_steps = max_len.min(self.sin_pe.len() / d);
+        for step in 0..max_steps {
             if beams.iter().all(|b| b.finished) {
                 break;
             }
@@ -429,11 +435,7 @@ impl MathModel {
                         let vh_all = &beam.self_v[l][h];
                         for p in 0..past_len {
                             let kp = &kh_all[p * hd..(p + 1) * hd];
-                            let mut dot = 0.0_f32;
-                            for k in 0..hd {
-                                dot += qh[k] * kp[k];
-                            }
-                            scores[p] = dot * scale;
+                            scores[p] = crate::ops::dot_f32_f32(qh, kp, avx2) * scale;
                         }
                         softmax_inplace(&mut scores[..past_len]);
                         let oh = &mut attn_cat[h * hd..(h + 1) * hd];
@@ -441,9 +443,7 @@ impl MathModel {
                         for p in 0..past_len {
                             let wp = scores[p];
                             let vp = &vh_all[p * hd..(p + 1) * hd];
-                            for k in 0..hd {
-                                oh[k] += wp * vp[k];
-                            }
+                            crate::ops::axpy_f32(oh, wp, vp, avx2);
                         }
                     }
                     linear(&attn_cat, 1, &lw.self_proj_w, lw.self_proj_b, &mut proj_buf);
@@ -462,11 +462,7 @@ impl MathModel {
                         let cv = &cross_vs[l][h * s_len * hd..(h + 1) * s_len * hd];
                         for p in 0..s_len {
                             let kp = &ck[p * hd..(p + 1) * hd];
-                            let mut dot = 0.0_f32;
-                            for k in 0..hd {
-                                dot += qh[k] * kp[k];
-                            }
-                            scores[p] = dot * scale;
+                            scores[p] = crate::ops::dot_f32_f32(qh, kp, avx2) * scale;
                         }
                         softmax_inplace(&mut scores[..s_len]);
                         let oh = &mut attn_cat[h * hd..(h + 1) * hd];
@@ -474,9 +470,7 @@ impl MathModel {
                         for p in 0..s_len {
                             let wp = scores[p];
                             let vp = &cv[p * hd..(p + 1) * hd];
-                            for k in 0..hd {
-                                oh[k] += wp * vp[k];
-                            }
+                            crate::ops::axpy_f32(oh, wp, vp, avx2);
                         }
                     }
                     linear(&attn_cat, 1, &lw.cross_proj_w, lw.cross_proj_b, &mut proj_buf);
@@ -545,9 +539,19 @@ impl MathModel {
             candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
             candidates.truncate(beam_width);
 
+            let mut remaining = vec![0usize; beams.len()];
+            for &(bi, _, _) in &candidates {
+                remaining[bi] += 1;
+            }
+            let mut slots: Vec<Option<Beam>> = beams.into_iter().map(Some).collect();
             let mut next_beams = Vec::with_capacity(candidates.len());
             for (bi, tid, sc) in candidates {
-                let mut nb = beams[bi].clone();
+                remaining[bi] -= 1;
+                let mut nb = if remaining[bi] == 0 {
+                    slots[bi].take().unwrap()
+                } else {
+                    slots[bi].as_ref().unwrap().clone()
+                };
                 nb.score = sc;
                 if !nb.finished {
                     if tid == EOS_ID {

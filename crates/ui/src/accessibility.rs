@@ -179,6 +179,8 @@ fn semantics(key: &str) -> Semantics {
             | "hold-toggle"
             | "encircle-toggle"
             | "auto-math-ink-toggle"
+            | "math-auto-solve"
+            | "tool-wheel-barrel"
             | "autosave-toggle"
             | "motion-toggle"
             | "reopen-documents"
@@ -248,7 +250,14 @@ impl Accessibility {
         FocusHandle::new(key).focus(window);
     }
     pub fn begin(&self) {
-        self.controls.borrow_mut().clear();
+        let mut controls = self.controls.borrow_mut();
+        let mut bounds = self.bounds.borrow_mut();
+        if bounds.len() > 256 {
+            let live: std::collections::HashSet<&str> =
+                controls.iter().map(|c| c.key.as_str()).collect();
+            bounds.retain(|k, _| live.contains(k.as_str()));
+        }
+        controls.clear();
     }
     pub fn label_for(key: &str, label: &str) -> String {
         match key {

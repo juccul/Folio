@@ -176,7 +176,7 @@ fn from_oklch(lightness: f32, chroma: f32, hue: f32) -> u32 {
 }
 /// Default page color in dark mode when paper follows the theme.
 const DARK_PAPER: u32 = 0x0e0e0e;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
     pub bg: u32,
     pub surface: u32,
@@ -534,10 +534,15 @@ impl Glass for crate::compat::Div {
     }
 }
 pub fn mix(a: u32, b: u32, amount: f32) -> u32 {
+    let amount = if amount.is_finite() {
+        amount.clamp(0., 1.)
+    } else {
+        0.
+    };
     let channel = |shift: u32| {
         let a = ((a >> shift) & 255) as f32;
         let b = ((b >> shift) & 255) as f32;
-        (a + (b - a) * amount).round() as u32
+        (a + (b - a) * amount).round().clamp(0., 255.) as u32
     };
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }

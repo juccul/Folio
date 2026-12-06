@@ -26,7 +26,7 @@ FUNCTIONS = {'sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'asin', 'acos', 'atan',
 COMMANDS = {'frac', 'dfrac', 'tfrac', 'sqrt', 'left', 'right', 'cdot', 'times',
             'div', 'pi', 'infty', 'le', 'leq', 'ge', 'geq', 'neq', 'ne',
             'mathrm', 'operatorname', 'text', 'degree', 'circ', 'vert', 'lvert', 'rvert'} | FUNCTIONS
-TOKEN = re.compile(r'\\[A-Za-z]+|\\[,;! ]|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|'
+TOKEN = re.compile(r'\\[A-Za-z]+|\\[,;! ]|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|'
                    r'[A-Za-z][A-Za-z0-9]*|<=|>=|!=|:=|\*\*|[^\s]')
 ALIASES = {'×': '*', '÷': '/', '−': '-', 'π': 'pi', '∞': 'oo', '≤': '<=', '≥': '>=',
            '\\cdot': '*', '\\times': '*', '\\div': '/', '\\pi': 'pi', '\\infty': 'oo',
@@ -94,7 +94,7 @@ class Parser:
                 child = self.expression(0, stop_bar=True)
                 self.take('|')
                 return self.node('function', 'abs', [child], start)
-            if re.fullmatch(r'\d+(?:\.\d*)?(?:[eE][+-]?\d+)?', token):
+            if re.fullmatch(r'(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?', token):
                 exponent = re.search(r'[eE]([+-]?\d+)$', token)
                 if exponent and abs(int(exponent[1])) > 1000:
                     raise MathInputError('Scientific exponent exceeds 1000.')
@@ -136,9 +136,13 @@ class Parser:
                 inverse = exponent
                 while inverse and inverse.kind == 'group':
                     inverse = inverse.children[0]
-                if token in ('sin', 'cos', 'tan') and inverse and inverse.kind == 'neg' and inverse.children[0].value == '1':
-                    token = 'a' + token
-                    exponent = None
+                if token in ('sin', 'cos', 'tan') and inverse and inverse.kind == 'neg':
+                    inner = inverse.children[0]
+                    while inner.kind == 'group':
+                        inner = inner.children[0]
+                    if inner.value == '1':
+                        token = 'a' + token
+                        exponent = None
                 node = self.node('function', token, [child] + ([base] if base else []), start)
                 return self.node('pow', children=[node, exponent], start=start) if exponent else node
             if not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', token):
@@ -178,11 +182,12 @@ class Parser:
                 continue
             if token == '_':
                 self.take()
-                index = self.atom()
-                if left.kind != 'symbol' or index.kind not in ('symbol', 'number', 'group'):
-                    raise MathInputError('Only variable subscripts are supported.')
-                value = index.children[0].value if index.kind == 'group' else index.value
-                left = self.node('symbol', left.value + '_' + value, start=left.start)
+                index = self.group() if self.peek() == '{' else self.atom()
+                while index.kind == 'group':
+                    index = index.children[0]
+                if left.kind != 'symbol' or index.kind not in ('symbol', 'number') or not re.fullmatch(r'[A-Za-z0-9]+', index.value):
+                    raise MathInputError('Variable subscripts must be a simple name or nonnegative integer.')
+                left = self.node('symbol', left.value + '_' + index.value, start=left.start)
                 continue
             explicit = token in ('+', '-', '*', '/', '^')
             precedence = {'+': 10, '-': 10, '*': 20, '/': 20, '^': 30}.get(token, 20)
@@ -283,7 +288,7 @@ class Compiler:
         if kind == 'function':
             name = node.value
             argument = args[0]
-            if name == 'factorial' and (argument.is_number is not True or argument>1000 or argument.is_integer is not True or argument<0):
+            if name == 'factorial' and (argument.is_number is not True or argument.is_integer is not True or argument < 0 or argument > 1000):
                 raise MathInputError('Interactive factorials require an integer between 0 and 1000.')
             if name in ('log','ln'):
                 self.condition(s.Ne(argument,0))

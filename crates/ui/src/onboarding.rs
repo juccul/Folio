@@ -195,6 +195,19 @@ impl Clip {
     /// Shows the frame due `at` seconds in, taking frames from the worker as
     /// their times pass (or waiting for them, with `wait`, for snapshots).
     fn advance(&mut self, at: f32, wait: bool) {
+        if !wait && at - self.shown_until > 0.5 {
+            // Returning from minimize/hide: jump to the newest ready frame
+            // instead of fast-forwarding a burst of old frames.
+            let mut latest = None;
+            while let Ok(frame) = self.frames.try_recv() {
+                latest = Some(frame);
+            }
+            if let Some(frame) = latest {
+                self.pixels.set(frame.size.0, frame.size.1, frame.rgba);
+            }
+            self.shown_until = at;
+            return;
+        }
         while self.shown_until <= at {
             let frame = if wait {
                 self.frames.recv().ok()
@@ -259,6 +272,9 @@ struct Ripples {
     speed: Vec<f32>,
     /// The cells under a wall: they hold still.
     solid: Vec<bool>,
+    /// Walls and origin used to compute `solid`, so static frames skip the scan.
+    cached_walls: Vec<Wall>,
+    cached_origin: (f32, f32),
     /// Steps owed to the clock.
     owed: f32,
     last: Option<Instant>,
@@ -282,6 +298,7 @@ impl Ripples {
             self.height = vec![0.; cols * rows];
             self.speed = vec![0.; cols * rows];
             self.solid = vec![false; cols * rows];
+            self.cached_walls.clear();
             self.calm = true;
         }
     }
@@ -290,6 +307,12 @@ impl Ripples {
     }
     /// Stands `walls` in the water, in place of the last ones.
     fn walls(&mut self, walls: &[Wall]) {
+        if self.cached_walls == walls && self.cached_origin == self.origin {
+            return;
+        }
+        self.cached_walls.clear();
+        self.cached_walls.extend_from_slice(walls);
+        self.cached_origin = self.origin;
         for j in 0..self.rows {
             for i in 0..self.cols {
                 let (x, y) = self.at(i, j);
@@ -624,7 +647,11 @@ impl NotesView {
         let pinned: Option<f32> = None;
         let (opened, stepped) = (tour.opened, tour.stepped);
         let clip = tour.clip.as_mut().expect("just made");
-        let at = pinned.unwrap_or_else(|| clip.started.elapsed().as_secs_f32());
+        let at = if reduce {
+            0.
+        } else {
+            pinned.unwrap_or_else(|| clip.started.elapsed().as_secs_f32())
+        };
         clip.advance(at, pinned.is_some());
         let pixels = clip.pixels.clone();
         // The entrances' clocks; Reduce Motion shows everything in place

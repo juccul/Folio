@@ -230,7 +230,7 @@ impl NotesView {
         }
         items = items.child(document_actions::separator(theme)).child(
             self.menu_row(
-                "delete-folder",
+                "folder-menu-delete",
                 "Delete empty folder".into(),
                 div().text_color(rgb(theme.destructive)).child("Delete empty folder"),
                 Icon::Trash,
@@ -259,7 +259,7 @@ impl NotesView {
         if trashed > 0 {
             let label = format!("View {trashed} in Trash");
             items = items.child(self.menu_row(
-                "view-folder-trash",
+                "folder-menu-trash",
                 label.clone().into(),
                 div().child(label),
                 Icon::Trash,

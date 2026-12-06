@@ -31,7 +31,8 @@ pub fn export(doc: &Document, assets: &Path, path: &Path) -> Result<()> {
     let mut annotations = krilla::Document::new();
     for page in &doc.pages {
         let svg = page_svg(page, assets, page.properties.pdf.is_none())?;
-        let tree = resvg::usvg::Tree::from_str(&svg, &svg_options())?;
+        let options = page_options(page);
+        let tree = resvg::usvg::Tree::from_str(&svg, &options)?;
         let size =
             krilla::geom::Size::from_wh(tree.size().width() * 0.75, tree.size().height() * 0.75)
                 .ok_or_else(|| Error::Invalid("Invalid PDF page size".into()))?;
@@ -75,11 +76,12 @@ pub fn export(doc: &Document, assets: &Path, path: &Path) -> Result<()> {
         if originals.contains_key(&background.asset) {
             continue;
         }
-        let mut source = Pdf::load(asset_path(assets, &background.asset)?)
+        let source_path = asset_path(assets, &background.asset)?;
+        let mut source = Pdf::load(&source_path)
+            .or_else(|_| Pdf::load_with_password(&source_path, ""))
             .map_err(|e| Error::Invalid(format!("Original PDF: {e}")))?;
         if source.is_encrypted() {
-            source
-                .decrypt("")
+            source = Pdf::load_with_password(&source_path, "")
                 .map_err(|_| Error::Invalid("Unlock this PDF before export".into()))?;
         }
         source.renumber_objects_with(output.max_id + 1);
@@ -209,7 +211,12 @@ pub fn export(doc: &Document, assets: &Path, path: &Path) -> Result<()> {
                 id
             } else {
                 let new_id = output.new_object_id();
-                if let Ok(annotations) = dictionary.get(b"Annots").and_then(PdfObject::as_array) {
+                let annots = dictionary.get(b"Annots").ok().and_then(|v| match v {
+                    PdfObject::Array(a) => Some(a.clone()),
+                    PdfObject::Reference(r) => output.get_object(*r).ok()?.as_array().ok().cloned(),
+                    _ => None,
+                });
+                if let Some(annotations) = annots {
                     let mut copies = Vec::new();
                     for annotation in annotations {
                         if let Ok(original_id) = annotation.as_reference() {
@@ -240,10 +247,23 @@ pub fn export(doc: &Document, assets: &Path, path: &Path) -> Result<()> {
                 }
                 new_id
             };
-            let form = Stream::new(
-                dictionary! {"Type"=>"XObject","Subtype"=>"Form","BBox"=>vec![0.into(),0.into(),(page.properties.width*0.75).into(),(page.properties.height*0.75).into()],"Resources"=>resources(&overlay,overlay_id)},
-                overlay.get_page_content(overlay_id),
-            );
+            let mut form_dict = dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![
+                    0.into(),
+                    0.into(),
+                    (page.properties.width * 0.75).into(),
+                    (page.properties.height * 0.75).into(),
+                ],
+                "Resources" => resources(&overlay, overlay_id),
+            };
+            if let Ok(overlay_dict) = overlay.get_dictionary(overlay_id)
+                && let Ok(group) = overlay_dict.get(b"Group")
+            {
+                form_dict.set("Group", group.clone());
+            }
+            let form = Stream::new(form_dict, overlay.get_page_content(overlay_id));
             let form_id = output.add_object(form);
 
             let mut xobjects = resource
@@ -255,7 +275,13 @@ pub fn export(doc: &Document, assets: &Path, path: &Path) -> Result<()> {
                     _ => None,
                 })
                 .unwrap_or_default();
-            let name = format!("FolioOverlay{i}");
+            // Avoid colliding with existing /FolioOverlay* XObjects when re-exporting a PDF.
+            let mut name = format!("FolioOverlay{i}");
+            let mut suffix = 1usize;
+            while xobjects.has(name.as_bytes()) {
+                name = format!("FolioOverlay{i}_{suffix}");
+                suffix += 1;
+            }
             xobjects.set(name.as_bytes(), form_id);
             resource.set("XObject", xobjects);
             dictionary.set("Resources", resource);
@@ -270,17 +296,30 @@ pub fn export(doc: &Document, assets: &Path, path: &Path) -> Result<()> {
                     value.as_array().ok().cloned()
                 })
                 .ok_or_else(|| Error::Invalid("PDF page has no box".into()))?;
+            if crop.len() < 4 {
+                return Err(Error::Invalid("PDF page has an incomplete box".into()));
+            }
             let n = |i: usize| crop.get(i).and_then(|v| v.as_float().ok()).unwrap_or(0.);
-            let (x, y, w, h) = (n(0), n(1), n(2) - n(0), n(3) - n(1));
+            let (x0, y0, x1, y1) = (n(0), n(1), n(2), n(3));
+            let (x, y, w, h) = (x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs());
+            let resolve_obj = |obj: &PdfObject| -> Option<PdfObject> {
+                if let PdfObject::Reference(r) = obj {
+                    output.get_object(*r).ok().cloned()
+                } else {
+                    Some(obj.clone())
+                }
+            };
             let rotate = dictionary
                 .get(b"Rotate")
                 .ok()
+                .and_then(&resolve_obj)
                 .and_then(|v| v.as_i64().ok())
                 .unwrap_or(0)
                 .rem_euclid(360);
             let unit = dictionary
                 .get(b"UserUnit")
                 .ok()
+                .and_then(&resolve_obj)
                 .and_then(|v| v.as_float().ok())
                 .filter(|v| v.is_finite() && *v > 0.)
                 .unwrap_or(1.);
@@ -325,7 +364,18 @@ pub fn export(doc: &Document, assets: &Path, path: &Path) -> Result<()> {
     catalog.set("Type", "Catalog");
     catalog.set("Pages", pages_id);
     if !names.is_empty() {
-        catalog_names.set("EmbeddedFiles", dictionary! {"Names"=>names});
+        // ISO 32000-1 §7.9.6: Name tree /Names arrays must be sorted by key.
+        let mut pairs: Vec<(PdfObject, PdfObject)> = names
+            .chunks_exact(2)
+            .map(|c| (c[0].clone(), c[1].clone()))
+            .collect();
+        pairs.sort_by(|(a, _), (b, _)| {
+            let ka = a.as_str().unwrap_or(&[]);
+            let kb = b.as_str().unwrap_or(&[]);
+            ka.cmp(kb)
+        });
+        let sorted_names: Vec<PdfObject> = pairs.into_iter().flat_map(|(k, v)| [k, v]).collect();
+        catalog_names.set("EmbeddedFiles", dictionary! {"Names"=>sorted_names});
         catalog.set("Names", catalog_names);
     }
     if !fields.is_empty() {
@@ -334,6 +384,7 @@ pub fn export(doc: &Document, assets: &Path, path: &Path) -> Result<()> {
     }
     let root = output.add_object(catalog);
     output.trailer.set("Root", root);
+    output.prune_objects();
     let mut bytes = Vec::new();
     output
         .save_to(&mut bytes)

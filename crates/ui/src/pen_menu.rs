@@ -73,14 +73,15 @@ impl PenSetting {
     }
     /// Step the setting up (`sign` = 1) or down (`sign` = -1) within its range.
     fn adjust(self, style: &mut folio_document::PenStyle, sign: f32) {
+        let round2 = |v: f32| (v * 100.).round() / 100.;
         match self {
-            Self::Width => style.width = (style.width + sign * 0.5).clamp(0.5, 50.),
-            Self::Opacity => style.opacity = (style.opacity + sign * 0.1).clamp(0.1, 1.),
+            Self::Width => style.width = round2((style.width + sign * 0.5).clamp(0.5, 50.)),
+            Self::Opacity => style.opacity = round2((style.opacity + sign * 0.1).clamp(0.1, 1.)),
             Self::Stabilization => {
-                style.stabilization = (style.stabilization + sign * 0.1).clamp(0., 0.9)
+                style.stabilization = round2((style.stabilization + sign * 0.1).clamp(0., 0.9))
             }
             Self::PressureResponse => {
-                style.pressure_gamma = (style.pressure_gamma + sign * 0.1).clamp(0.2, 3.)
+                style.pressure_gamma = round2((style.pressure_gamma + sign * 0.1).clamp(0.2, 3.))
             }
         }
     }

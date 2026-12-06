@@ -155,6 +155,7 @@ impl Command {
         let mut inserted = Vec::new();
         let mut removed: BTreeMap<Id, Removed> = BTreeMap::new();
         let mut page_indices = PageLookup::default();
+        let mut inserted_ids = std::collections::HashSet::<(Id, Id)>::new();
         let mut apply = |c: &Change, doc: &mut Document| match c {
             Change::InkText {
                 page,
@@ -203,11 +204,12 @@ impl Command {
                             }
                             p.order.push(*id);
                             inserted.push((*page, *id, *index));
+                            inserted_ids.insert((*page, *id));
                         }
                         p.objects.insert(*id, o.clone());
                     } else {
                         p.objects.remove(id);
-                        if !inserted.is_empty() {
+                        if inserted_ids.remove(&(*page, *id)) {
                             inserted.retain(|(p_id, o_id, _)| !(*p_id == *page && *o_id == *id));
                         }
                         if self.changes.len() == 1 {
@@ -230,12 +232,19 @@ impl Command {
                 let new = if forward { after } else { before };
                 if let Some(old) = old {
                     removed.remove(&old.id);
-                    inserted.retain(|(p_id, _, _)| *p_id != old.id);
+                    if !inserted_ids.is_empty() {
+                        inserted_ids.retain(|(p_id, _)| *p_id != old.id);
+                        inserted.retain(|(p_id, _, _)| *p_id != old.id);
+                    }
                     doc.pages.retain(|p| p.id != old.id)
                 }
                 if let Some(new) = new {
                     removed.remove(&new.id);
-                    inserted.retain(|(p_id, _, _)| *p_id != new.id);
+                    if !inserted_ids.is_empty() {
+                        inserted_ids.retain(|(p_id, _)| *p_id != new.id);
+                        inserted.retain(|(p_id, _, _)| *p_id != new.id);
+                    }
+                    doc.pages.retain(|p| p.id != new.id);
                     doc.pages.insert((*index).min(doc.pages.len()), new.clone())
                 }
             }

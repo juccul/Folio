@@ -766,8 +766,7 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = Theme::new(&self.controller.settings);
-        let compact =
-            f32::from(window.viewport_size().width) / self.controller.settings.ui_scale < 800.;
+        let compact = f32::from(window.viewport_size().width) < 800.;
         let section = self.settings_section;
         let mut navigation = div()
             .flex()
@@ -802,7 +801,10 @@ impl NotesView {
                         .into_any_element(),
                     active,
                     cx,
-                    move |this, _, _| this.settings_section = target,
+                    move |this, _, _| {
+                        this.settings_section = target;
+                        this.settings_scroll.set_offset(Point::default());
+                    },
                 )
                 .justify_start()
                 .py_1p5()
@@ -886,7 +888,7 @@ impl NotesView {
                     .w(px(900.))
                     .max_w(px((f32::from(window.viewport_size().width) - 32.).max(300.)))
                     .h(px(
-                        (f32::from(window.viewport_size().height) - 96.).min(904.)
+                        (f32::from(window.viewport_size().height) - 96.).clamp(120., 904.)
                     ))
                     .glass_dialog(theme, theme.popover)
                     .rounded(px(theme.corner_lg()))

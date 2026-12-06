@@ -523,6 +523,7 @@ impl Controller {
         self.finish();
         self.tool = tool;
         self.temporary_selection = false;
+        self.selection_return_tool = Tool::Pen;
         self.read_only_return_tool = None;
         self.pending_text = None;
     }

@@ -265,7 +265,15 @@ impl InputCheck {
         serde_json::json!({
             "type":"folio_input_check", "schema_version":1,
             "folio_version":env!("CARGO_PKG_VERSION"), "os":std::env::consts::OS,
-            "session_type": if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {"wayland"} else {"x11"},
+            "session_type": if cfg!(windows) {
+                "windows"
+            } else if cfg!(target_os = "macos") {
+                "macos"
+            } else if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
+                "wayland"
+            } else {
+                "x11"
+            },
             "running":self.running, "elapsed_s":self.elapsed.unwrap_or_else(||self.start.elapsed()).as_secs_f64(),
             "tablet":{"hover":self.phases[0],"down":self.phases[1],"move":self.phases[2],"up":self.phases[3],"leave":self.phases[4],"cancel":self.phases[5],
                 "contact_pressure_range":self.pressure,"max_abs_tilt_degrees":self.tilt_max,"observed_button_mask":self.buttons,"eraser_frames":self.eraser,"invalid_frames":self.invalid},

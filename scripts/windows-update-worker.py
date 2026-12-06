@@ -128,7 +128,6 @@ def extract_portable(package, destination, intent, progress=None):
                         output.write(chunk)
                         report(progress, 'Extract portable payload')
                     output.flush()
-                    os.fsync(output.fileno())
             report(progress, 'Extract portable payload')
     validate_payload(destination, intent, progress)
 
@@ -203,8 +202,18 @@ class Windows:
                         try:
                             size = wintypes.DWORD(32768); path = ctypes.create_unicode_buffer(size.value)
                             if not self.kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
-                                raise ctypes.WinError(ctypes.get_last_error())
-                            if Path(path.value).resolve().is_relative_to(root):
+                                error = ctypes.get_last_error()
+                                # ERROR_GEN_FAILURE (31) or ERROR_INVALID_PARAMETER (87): process exited mid-query.
+                                if error in {31, 87} or (error == 5 and item.szExeFile.casefold() != 'folio.exe'):
+                                    continue
+                                raise ctypes.WinError(error)
+                            try:
+                                resolved_path = Path(path.value).resolve()
+                            except OSError:
+                                if item.szExeFile.casefold() != 'folio.exe':
+                                    continue
+                                raise
+                            if resolved_path.is_relative_to(root):
                                 processes.append(item.th32ProcessID)
                         finally:
                             self.kernel.CloseHandle(handle)
@@ -221,7 +230,19 @@ def relaunch(root, data):
     subprocess.Popen([str(root / 'bin/folio.exe'), '--data-dir', str(data), '--restart-after-update'], close_fds=True, creationflags=0x00000008)
 
 
+def retry_rename(source, destination, attempts=20, delay=0.25):
+    for attempt in range(attempts):
+        try:
+            source.rename(destination)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(delay)
+
+
 def install(intent, job, windows):
+    os.chdir(job)
     root = resolved(intent['root'])
     data = resolved(intent['data'])
     package = resolved(intent['package'])
@@ -250,24 +271,24 @@ def install(intent, job, windows):
         raise RuntimeError('There is not enough disk space to safely update and keep the previous version')
     previous = root.parent / f'.{root.name}-previous-{job.name}'
     incoming = root.parent / f'.{root.name}-incoming-{job.name}'
-    if intent['portable']:
-        incoming.mkdir()
-        extract_portable(package, incoming, intent, progress)
-    (job / 'ready').write_text('ready', encoding='utf-8')
-    windows.wait_parent(parent)
-    (job / 'parent-exited').write_text('closed', encoding='utf-8')
-    deadline = time.monotonic() + 120
-    while windows.other_instances(root):
-        if time.monotonic() >= deadline:
-            raise RuntimeError('Another Folio window is still open. Close it and retry; no files were replaced')
-        time.sleep(0.5)
     applied = False
     rollback_ready = False
     try:
         if intent['portable']:
-            root.rename(previous)
+            incoming.mkdir()
+            extract_portable(package, incoming, intent, progress)
+        (job / 'ready').write_text('ready', encoding='utf-8')
+        windows.wait_parent(parent)
+        (job / 'parent-exited').write_text('closed', encoding='utf-8')
+        deadline = time.monotonic() + 120
+        while windows.other_instances(root):
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Another Folio window is still open. Close it and retry; no files were replaced')
+            time.sleep(0.5)
+        if intent['portable']:
+            retry_rename(root, previous)
             rollback_ready = True
-            incoming.rename(root)
+            retry_rename(incoming, root)
         else:
             shutil.copytree(root, previous)
             rollback_ready = True
@@ -281,8 +302,8 @@ def install(intent, job, windows):
         if rollback_ready and previous.exists():
             failed = root.parent / f'.{root.name}-failed-{job.name}'
             if root.exists():
-                root.rename(failed)
-            previous.rename(root)
+                retry_rename(root, failed)
+            retry_rename(previous, root)
             if failed.exists():
                 shutil.rmtree(failed, ignore_errors=True)
         if not rollback_ready and previous.exists():
@@ -312,9 +333,11 @@ def main():
         partial.write_text(message, encoding='utf-8')
         os.replace(partial, job / 'error.txt')
         root, data = resolved(intent['root']), resolved(intent['data'])
-        if (job / 'parent-exited').exists() and (root / 'bin/folio.exe').exists():
+        parent_exited = (job / 'parent-exited').exists()
+        if parent_exited and (root / 'bin/folio.exe').exists():
             relaunch(root, data)
-        windows.message(message)
+        if parent_exited:
+            windows.message(message)
         raise SystemExit(1)
 
 

@@ -55,7 +55,7 @@ impl Thumbnails {
     pub(super) fn keep_covers(&mut self, window: &mut Window) {
         let covers: std::collections::HashSet<Id> =
             self.covers.values().map(|cover| cover.page_id).collect();
-        if self.entries.len() == covers.len() && self.pending.is_empty() {
+        if self.entries.keys().all(|id| covers.contains(id)) && self.pending.is_empty() {
             return;
         }
         self.entries.retain(|id, entry| {
@@ -268,13 +268,14 @@ impl NotesView {
         }
         let theme = Theme::new(&self.controller.settings);
         let palette = theme.canvas_for_page(&cover.key.properties);
-        let pdf_ready = cover
-            .key
-            .properties
-            .pdf
-            .as_ref()
-            .and_then(|p| p.preview_asset.as_ref())
-            .is_none_or(|a| self.controller.assets.join(a).is_file());
+        let pdf_ready = cover.key.pdf_ready
+            || cover
+                .key
+                .properties
+                .pdf
+                .as_ref()
+                .and_then(|p| p.preview_asset.as_ref())
+                .is_none_or(|a| self.controller.assets.join(a).is_file());
         let edge = thumbnail_edge(&cover.key.properties, max_height, window.scale_factor());
         if cover.key.theme != palette
             || cover.key.dark != theme.dark

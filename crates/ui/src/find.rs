@@ -28,6 +28,9 @@ pub(super) struct Find {
     current: Option<usize>,
     /// Center the current match once its document has loaded.
     reveal: bool,
+    /// When navigating backward across documents, jump to the last match on
+    /// the destination page once highlights finish loading.
+    reveal_last: bool,
     /// When the bar opened: the match details drop in once it has widened.
     opened: Instant,
     /// Opened in the library, where it filters the shelf by title instead
@@ -91,6 +94,7 @@ impl NotesView {
                 order: Vec::new(),
                 current: None,
                 reveal: false,
+                reveal_last: false,
                 opened: Instant::now(),
                 library,
                 _subscriptions: [subscription, submitted],
@@ -120,13 +124,16 @@ impl NotesView {
 
     /// Search for the field's text once typing has paused.
     fn search_typed(&mut self, cx: &mut Context<Self>) {
+        self.search_typed_inner(false, cx);
+    }
+    fn search_typed_inner(&mut self, immediate: bool, cx: &mut Context<Self>) {
         let Some(find) = &mut self.find else {
             return;
         };
         let Some(typed) = find.typed else {
             return;
         };
-        if typed.elapsed() < TYPING_PAUSE {
+        if !immediate && typed.elapsed() < TYPING_PAUSE {
             return;
         }
         find.typed = None;
@@ -193,12 +200,20 @@ impl NotesView {
         };
         if find.reveal && !self.controller.search_highlights.is_empty() {
             find.reveal = false;
+            if std::mem::take(&mut find.reveal_last)
+                && let Some(last) = self.controller.search_highlights.len().checked_sub(1)
+            {
+                self.controller.search_focus = last;
+            }
             self.reveal_match();
         }
     }
 
     /// Show the result at `position` in the find order.
     fn go_to_result(&mut self, position: usize) {
+        self.go_to_result_at(position, false);
+    }
+    fn go_to_result_at(&mut self, position: usize, focus_last: bool) {
         let Some(find) = &mut self.find else {
             return;
         };
@@ -207,6 +222,7 @@ impl NotesView {
         };
         find.current = Some(position);
         find.reveal = true;
+        find.reveal_last = focus_last;
         let result = &self.controller.search_results[index];
         let (note, page) = (result.note, result.page);
         let changed = note != self.controller.active;
@@ -218,6 +234,11 @@ impl NotesView {
             && let Some(find) = &mut self.find
         {
             find.reveal = false;
+            if std::mem::take(&mut find.reveal_last)
+                && let Some(last) = self.controller.search_highlights.len().checked_sub(1)
+            {
+                self.controller.search_focus = last;
+            }
             self.reveal_match();
         }
     }
@@ -225,6 +246,9 @@ impl NotesView {
     /// Step to the next or previous match: through the marks on this page,
     /// then to the neighboring result, wrapping around.
     pub(super) fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.find.as_ref().is_some_and(|find| find.typed.is_some()) {
+            self.search_typed_inner(true, cx);
+        }
         self.sync_find();
         let Some(find) = &self.find else {
             return;
@@ -253,15 +277,9 @@ impl NotesView {
                 } else {
                     (position + count - 1) % count
                 };
-                self.go_to_result(next);
-                if !forward
-                    && let Some(last) = self.controller.search_highlights.len().checked_sub(1)
-                {
-                    self.controller.search_focus = last;
-                    self.reveal_match();
-                }
+                self.go_to_result_at(next, !forward);
             }
-            None => self.go_to_result(if forward { 0 } else { count - 1 }),
+            None => self.go_to_result_at(if forward { 0 } else { count - 1 }, !forward),
         }
         cx.notify();
     }

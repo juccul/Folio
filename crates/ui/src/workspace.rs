@@ -77,9 +77,8 @@ impl NotesView {
     /// at for this window: what other views that show a document's cover
     /// beside the shelf ask for, so the two share one rendered image.
     pub(super) fn library_cover_height(&self, window: &Window) -> f32 {
-        let scale = self.controller.settings.ui_scale;
-        let width = f32::from(window.viewport_size().width) / scale;
-        LibraryGrid::new(width, width < 900.).cover_height() * scale
+        let width = f32::from(window.viewport_size().width);
+        LibraryGrid::new(width, width < 900.).cover_height()
     }
     pub(super) fn navigate_folder_control(
         &mut self,
@@ -899,8 +898,8 @@ impl NotesView {
                 .sessions
                 .get(&id)
                 .map(|s| s.document.pages.len());
-            let cover_w = (grid.card - LibraryGrid::INSET * 2.) * self.controller.settings.ui_scale;
-            let cover_h = grid.cover_height() * self.controller.settings.ui_scale;
+            let cover_w = grid.card - LibraryGrid::INSET * 2.;
+            let cover_h = grid.cover_height();
             let cached_cover = (!list_view)
                 .then(|| self.cached_cover_thumbnail(&n, cover_w, cover_h, window))
                 .flatten();
@@ -1331,11 +1330,9 @@ impl NotesView {
     }
     pub(super) fn library(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::new(&self.controller.settings);
-        let compact =
-            f32::from(window.viewport_size().width) / self.controller.settings.ui_scale < 900.;
+        let compact = f32::from(window.viewport_size().width) < 900.;
         // Short, narrow windows only fit the list; Grid is disabled there.
-        self.list_forced = compact
-            && f32::from(window.viewport_size().height) / self.controller.settings.ui_scale < 450.;
+        self.list_forced = compact && f32::from(window.viewport_size().height) < 450.;
         let list_view = self.list_view || self.list_forced;
         let title = match self.controller.filter {
             NoteFilter::All => "Documents".to_string(),
@@ -1389,10 +1386,7 @@ impl NotesView {
             .pt_2()
             .when(count == 0 && compact, |shelf| shelf.p_4())
             .when(count == 0, |shelf| shelf.overflow_y_scroll());
-        let grid = LibraryGrid::new(
-            f32::from(window.viewport_size().width) / self.controller.settings.ui_scale,
-            compact,
-        );
+        let grid = LibraryGrid::new(f32::from(window.viewport_size().width), compact);
         let columns = if list_view { 1 } else { grid.columns };
         let total = notes.len();
         // Only rows near the view are built: a large library would otherwise
@@ -2565,8 +2559,7 @@ impl NotesView {
         let editing = if self.controller.read_only() {
             div().id("editing-tools").flex_1()
         } else {
-            let compact =
-                f32::from(window.viewport_size().width) / self.controller.settings.ui_scale < 1100.;
+            let compact = f32::from(window.viewport_size().width) < 1100.;
             self.editing_tools(compact, cx)
         };
         div()
@@ -2597,14 +2590,13 @@ impl NotesView {
     }
     pub(super) fn pages_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::new(&self.controller.settings);
-        let scale = self.controller.settings.ui_scale;
         let session = self.controller.session();
         let total = session.document.pages.len();
         let current = session.page;
         // Thumbnails fill the sidebar's width; rows share the height of the
         // tallest page so every page lines up.
-        let width = 140. * scale;
-        let max_height = 200. * scale;
+        let width = 140.;
+        let max_height = 200.;
         let tallest = session
             .document
             .pages
@@ -2614,7 +2606,7 @@ impl NotesView {
                 (width / aspect.max(0.01)).min(max_height)
             })
             .fold(0., f32::max);
-        let row_height = tallest + 58. * scale;
+        let row_height = tallest + 58.;
         // Keep the current page in view as it changes, from the canvas or
         // the keyboard, without fighting the user's own scrolling.
         let follow = (self.controller.active, current);
@@ -2623,9 +2615,10 @@ impl NotesView {
             self.pages_scroll
                 .scroll_to_item(current, ScrollStrategy::Top);
         }
-        let rows = uniform_list(
-            "page-thumbnails",
+        let rows = virtual_list(
+            "page-list",
             total,
+            row_height,
             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let theme = Theme::new(&this.controller.settings);
                 let mut rows = Vec::new();

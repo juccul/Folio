@@ -65,12 +65,20 @@ impl TabletRole {
         if info._use != ffi::XISlavePointer && info._use != ffi::XIFloatingSlave {
             return Self::None;
         }
-        let name = unsafe { CStr::from_ptr(info.name) }.to_string_lossy().to_lowercase();
-        let classes = unsafe {
-            slice::from_raw_parts(
-                info.classes as *const *const ffi::XIAnyClassInfo,
-                info.num_classes as usize,
-            )
+        let name = if info.name.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(info.name) }.to_string_lossy().to_lowercase()
+        };
+        let classes = if info.classes.is_null() || info.num_classes <= 0 {
+            &[]
+        } else {
+            unsafe {
+                slice::from_raw_parts(
+                    info.classes as *const *const ffi::XIAnyClassInfo,
+                    info.num_classes as usize,
+                )
+            }
         };
         let (mut pressure, mut tilt_x, mut tilt_y) = (None, None, None);
         for &class in classes {

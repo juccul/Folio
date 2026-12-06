@@ -520,6 +520,7 @@ pub struct NotesView {
 pub struct ScrollHandle {
     pub key: String,
     pub request: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    pub pending_offset: std::rc::Rc<std::cell::Cell<Option<[f32; 2]>>>,
     pub position: std::rc::Rc<std::cell::Cell<Option<rune::ScrollPos>>>,
     /// A thumb's offset along the viewport, kept current while it scrolls.
     pub thumb: rune::Live<[f32; 2]>,
@@ -529,6 +530,7 @@ impl Default for ScrollHandle {
         Self {
             key: String::new(),
             request: Default::default(),
+            pending_offset: Default::default(),
             position: Default::default(),
             thumb: rune::Live::new([0., 0.]),
         }
@@ -544,14 +546,22 @@ impl ScrollHandle {
             ..Self::default()
         }
     }
-    pub fn set_offset(&self, _: Point<Pixels>) {}
+    pub fn set_offset(&self, offset: Point<Pixels>) {
+        self.pending_offset.set(Some([
+            (-f32::from(offset.x)).max(0.),
+            (-f32::from(offset.y)).max(0.),
+        ]));
+    }
     pub fn scroll_to(&self, index: usize) {
+        compat::hint_virtual_scroll(&self.key, index);
         self.request.set(Some(index));
     }
     pub fn scroll_to_item(&self, index: usize, _: ScrollStrategy) {
+        compat::hint_virtual_scroll(&self.key, index);
         self.request.set(Some(index));
     }
     pub fn scroll_to_item_strict(&self, index: usize, _: ScrollStrategy) {
+        compat::hint_virtual_scroll(&self.key, index);
         self.request.set(Some(index));
     }
     pub fn offset(&self) -> Point<Pixels> {
@@ -571,6 +581,9 @@ impl ScrollHandle {
     }
     pub fn take_request(&self) -> Option<usize> {
         self.request.take()
+    }
+    pub fn take_offset(&self) -> Option<[f32; 2]> {
+        self.pending_offset.take()
     }
 }
 #[derive(Clone, Copy)]
@@ -755,7 +768,7 @@ impl NotesView {
         let easing = self.canvas_ease.last.is_some()
             || self.canvas_glide.is_some()
             || self.controller.select_morph.is_some()
-            || self.tour.is_some();
+            || (self.tour.is_some() && !self.controller.settings.reduce_motion);
         let images_ready = paint::take_images_ready();
         // Ink and image rasters notify when they finish (`finished` / `images_ready`);
         // the view need not rebuild every frame while they run.
@@ -845,6 +858,7 @@ impl NotesView {
             KeyBinding::new("t", Text, Some("Folio && !FolioField")),
             KeyBinding::new("s", Shapes, Some("Folio && !FolioField")),
             KeyBinding::new("ctrl-+", ZoomIn, Some("Folio && !FolioField")),
+            KeyBinding::new("ctrl-shift-+", ZoomIn, Some("Folio && !FolioField")),
             // The same key without Shift, as in other apps.
             KeyBinding::new("ctrl-=", ZoomIn, Some("Folio && !FolioField")),
             KeyBinding::new("ctrl-shift-=", ZoomIn, Some("Folio && !FolioField")),
@@ -1692,7 +1706,9 @@ impl NotesView {
         {
             return;
         }
-        let mut start = stack.viewport(before, before_page, after_page);
+        let Some(mut start) = stack.try_viewport(before, before_page, after_page) else {
+            return;
+        };
         let reach = self
             .canvas_bounds
             .map_or(600., |b| f32::from(b.size.height));
@@ -2239,7 +2255,7 @@ impl NotesView {
             timestamp: self.start.elapsed().as_millis() as u64,
         };
         let was_panning = matches!(self.controller.interaction, Some(Interaction::Pan { .. }));
-        if phase == Phase::Up && self.mouse_pan {
+        if matches!(phase, Phase::Up | Phase::Cancel) && self.mouse_pan {
             self.mouse_pan = false;
         }
         if self.region_input(event.phase, event.position, cx) {
@@ -2464,8 +2480,7 @@ impl NotesView {
         let anchor = self.accessibility.control_bounds_for_key(&anchor_key);
         let viewport = window.viewport_size();
         let margin = 8.;
-        let width = (286. * self.controller.settings.ui_scale)
-            .min((f32::from(viewport.width) - margin * 2.).max(1.));
+        let width = 286_f32.min((f32::from(viewport.width) - margin * 2.).max(1.));
         let x = anchor
             .map_or(f32::from(viewport.width) - width - margin, |r| r.x0 as f32)
             .clamp(
@@ -3026,8 +3041,7 @@ impl NotesView {
                 self.popover_frame(window, width, estimate)
             });
             let room = frame.map_or(
-                (f32::from(window.viewport_size().height) / self.controller.settings.ui_scale - 160.)
-                    .max(160.),
+                (f32::from(window.viewport_size().height) - 160.).max(160.),
                 |frame| frame.room - 16.,
             );
             let rows_height = 8. + rows.len() as f32 * 33. + 42.;
@@ -3099,7 +3113,6 @@ impl NotesView {
             })
             .child(actions);
         let max_height = (f32::from(window.viewport_size().height)
-            / self.controller.settings.ui_scale
             - if picker { 96. } else { 48. })
         .max(240.);
         transitions::Transitions::dialog_layer(div())
@@ -3206,9 +3219,7 @@ impl NotesView {
         let cursor = self.modal_cursor.min(matches.len().saturating_sub(1));
         // Whole rows of the list fit what the window leaves; the preview
         // needs about ten.
-        let rows = ((f32::from(window.viewport_size().height) / self.controller.settings.ui_scale
-            - 220.)
-            / PICKER_ROW)
+        let rows = ((f32::from(window.viewport_size().height) - 220.) / PICKER_ROW)
             .floor()
             .clamp(6., 10.);
         let room = rows * PICKER_ROW;
@@ -3251,7 +3262,12 @@ impl NotesView {
             let lower = note.title.to_lowercase();
             let highlights = lower
                 .find(&query)
-                .filter(|_| !query.is_empty() && lower.len() == note.title.len())
+                .filter(|&start| {
+                    !query.is_empty()
+                        && lower.len() == note.title.len()
+                        && note.title.is_char_boundary(start)
+                        && note.title.is_char_boundary(start + query.len())
+                })
                 .map(|start| {
                     vec![(
                         start..start + query.len(),
@@ -3441,16 +3457,12 @@ impl NotesView {
     ) -> Div {
         let theme = Theme::new(&self.controller.settings);
         let id = note.id;
-        let scale = self.controller.settings.ui_scale;
-        // Over the library the cover is asked for at the size its cards
-        // use: a page has one cached thumbnail, and two sizes would each
-        // discard the other's every frame.
         let h = if self.library_open {
             self.library_cover_height(window)
         } else {
-            max_height.max(120.) * scale
+            max_height.max(120.)
         };
-        let w = width * scale;
+        let w = width;
         let page_corner = (theme.radius - 1.).max(0.);
         let cached = self.cached_cover_at(note, w, h, true, window);
         let preview = cached.is_none().then(|| self.controller.library_preview(id)).flatten();
@@ -3481,7 +3493,7 @@ impl NotesView {
         } else {
             div()
                 .w_full()
-                .h(px(h / scale * 0.75))
+                .h(px(h * 0.75))
                 .rounded(px(theme.radius))
                 .border_1()
                 .border_color(theme.cover_edge())

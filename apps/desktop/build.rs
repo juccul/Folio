@@ -56,5 +56,7 @@ END
             .unwrap();
     }
     #[cfg(target_os = "linux")]
-    build_linux::link_libraries();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        build_linux::link_libraries();
+    }
 }

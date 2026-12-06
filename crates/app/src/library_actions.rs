@@ -227,6 +227,9 @@ impl Controller {
             let next = document.metadata.id;
             self.sessions.insert(next, Session::new(document));
             self.activate_note(next);
+            self.end_temporary_selection();
+            self.follow_read_only();
+            self.search_highlights.clear();
             self.bootstrap_document = Some(next);
             self.provisional_imports.insert(next);
         }

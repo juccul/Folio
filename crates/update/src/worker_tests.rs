@@ -147,7 +147,7 @@ impl Session {
 
     fn expect_state(&self, expected: State) {
         match self.event() {
-            Event::State(actual) => assert_eq!(actual, expected),
+            Event::State(actual) | Event::CheckState(actual) => assert_eq!(actual, expected),
             Event::CheckError(error) => panic!("expected {expected:?}, got check error {error:?}"),
         }
     }

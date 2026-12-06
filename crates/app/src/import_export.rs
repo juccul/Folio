@@ -202,6 +202,9 @@ impl Controller {
         let Some(s) = self.sessions.get(&note) else {
             return;
         };
+        if s.document.metadata.trashed {
+            return;
+        }
         // Replace only an untouched placeholder. Never replace a page with annotations.
         let placeholder = is_blank_placeholder(&s.document);
         let index = if placeholder {

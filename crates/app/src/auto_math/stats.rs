@@ -55,7 +55,15 @@ impl Distribution {
             Self::ChiSquare { df } => chi2_cdf(x, df),
             Self::FDist { d1, d2 } => f_cdf(x, d1, d2),
             Self::Binomial { n, p } => binom_cdf(n, p, x.floor() as i64),
-            Self::Poisson { mu } => poisson_cdf(mu, x.floor() as i64),
+            Self::Poisson { mu } => {
+                if x < 0.0 {
+                    Some(0.0)
+                } else if x >= (i64::MAX - 1) as f64 {
+                    Some(1.0)
+                } else {
+                    poisson_cdf(mu, x.floor() as i64)
+                }
+            }
             Self::ShapiroWilk { n } => shapiro_wilk_cdf(n, x),
             _ => None,
         }
@@ -258,7 +266,8 @@ fn gamma_series(a: f64, x: f64) -> f64 {
     let mut ap = a;
     let mut term = 1.0 / a;
     let mut sum = term;
-    for _ in 0..400 {
+    let max_iter = 400usize.max((a.sqrt() * 20.0).ceil() as usize).min(20_000);
+    for _ in 0..max_iter {
         ap += 1.0;
         term *= x / ap;
         sum += term;
@@ -276,7 +285,8 @@ fn gamma_cf(a: f64, x: f64) -> f64 {
     let mut c = 1.0 / FPMIN;
     let mut d = 1.0 / b;
     let mut h = d;
-    for i in 1..=400 {
+    let max_iter = 400usize.max((a.sqrt() * 20.0).ceil() as usize).min(20_000);
+    for i in 1..=max_iter {
         let an = -(i as f64) * (i as f64 - a);
         b += 2.0;
         d = an * d + b;
@@ -880,9 +890,16 @@ pub fn shapiro_wilk_stat(values: &[f64]) -> Option<f64> {
     }
     let half = n / 2;
     let mut num = 0.0_f64;
-    for i in 1..=half {
-        let a = shapiro_wilk_weight(n, i)?;
-        num += a * (sorted[n - i] - sorted[i - 1]);
+    if n > 50 {
+        let weights = royston_weights(n)?;
+        for i in 1..=half {
+            num += weights[i - 1] * (sorted[n - i] - sorted[i - 1]);
+        }
+    } else {
+        for i in 1..=half {
+            let a = shapiro_wilk_weight(n, i)?;
+            num += a * (sorted[n - i] - sorted[i - 1]);
+        }
     }
     Some(((num * num) / ss).clamp(0.0, 1.0))
 }
@@ -997,8 +1014,11 @@ pub fn poisson_cdf(mu: f64, k: i64) -> Option<f64> {
     if mu == 0.0 {
         return Some(1.0);
     }
+    if k == i64::MAX {
+        return Some(1.0);
+    }
     // Exact identity: P(Pois(mu) <= k) = Q(k + 1, mu).
-    Some(reg_gamma_q((k + 1) as f64, mu).clamp(0.0, 1.0))
+    Some(reg_gamma_q((k as f64) + 1.0, mu).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]

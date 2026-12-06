@@ -250,6 +250,9 @@ impl Controller {
                         let next = document.metadata.id;
                         self.sessions.insert(next, Session::new(document));
                         self.activate_note(next);
+                        self.end_temporary_selection();
+                        self.follow_read_only();
+                        self.search_highlights.clear();
                         self.bootstrap_document = Some(next);
                         self.provisional_imports.insert(next);
                     }
@@ -283,6 +286,12 @@ impl Controller {
         self.trim_sessions(32 * 1024 * 1024);
         const BUDGET: usize = 24 * 1024 * 1024;
         let before_previews = self.previews.len();
+        if self.previews.len() > 256 {
+            let note = self.active;
+            let page = self.page().id;
+            self.previews
+                .retain(|(n, p, _), preview| (*n == note && *p == page) || !preview.bgra.is_empty());
+        }
         if self.previews.values().map(|p| p.bgra.len()).sum::<usize>() > BUDGET {
             let note = self.active;
             let page = self.page().id;

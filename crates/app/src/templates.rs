@@ -17,6 +17,9 @@ impl Controller {
         Ok(())
     }
     pub fn add_template_page(&mut self, id: Id) -> Result<(), String> {
+        if self.read_only() {
+            return Err("Restore this document before editing".into());
+        }
         self.finish();
         let template = self
             .settings
@@ -56,7 +59,9 @@ impl Controller {
     pub(crate) fn template_page_ready(&mut self, note: Id, page: Page) {
         self.import_finished(note);
         self.library_imports.remove(&note);
-        if let Some(session) = self.sessions.get(&note) {
+        if let Some(session) = self.sessions.get(&note)
+            && !session.document.metadata.trashed
+        {
             let index = session.document.pages.len();
             self.commit_to(
                 note,

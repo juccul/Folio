@@ -137,10 +137,11 @@ pub(super) fn drag_region() -> Div {
             return e;
         }
         e.on_secondary_press(
-            |_: &mut AppState, press: rune::PointerPress, _: &mut rune::Tx| {
+            |s: &mut AppState, press: rune::PointerPress, _: &mut rune::Tx| {
+                let scale = s.view.borrow().controller.settings.ui_scale as f64;
                 winit::platform::client_frame::show_window_menu(winit::dpi::LogicalPosition::new(
-                    press.x as f64,
-                    press.y as f64,
+                    press.x as f64 * scale,
+                    press.y as f64 * scale,
                 ));
             },
         )
@@ -196,28 +197,24 @@ fn resize_regions(
     let (corner, border) = (8., 4.);
     let rect = |x, y, w, h| Bounds::new(point(px(x), px(y)), super::size(px(w), px(h)));
     let mut regions = vec![];
-    if !tiling.top {
-        regions.push((
-            ResizeDirection::North,
-            rect(corner, 0., width - corner * 2., border),
-        ));
+    let edge_w = (width - corner * 2.).max(0.);
+    let edge_h = (height - corner * 2.).max(0.);
+    if !tiling.top && edge_w > 0. {
+        regions.push((ResizeDirection::North, rect(corner, 0., edge_w, border)));
     }
-    if !tiling.bottom {
+    if !tiling.bottom && edge_w > 0. {
         regions.push((
             ResizeDirection::South,
-            rect(corner, height - border, width - corner * 2., border),
+            rect(corner, (height - border).max(0.), edge_w, border),
         ));
     }
-    if !tiling.left {
-        regions.push((
-            ResizeDirection::West,
-            rect(0., corner, border, height - corner * 2.),
-        ));
+    if !tiling.left && edge_h > 0. {
+        regions.push((ResizeDirection::West, rect(0., corner, border, edge_h)));
     }
-    if !tiling.right {
+    if !tiling.right && edge_h > 0. {
         regions.push((
             ResizeDirection::East,
-            rect(width - border, corner, border, height - corner * 2.),
+            rect((width - border).max(0.), corner, border, edge_h),
         ));
     }
     for (edge, x, y, available) in [

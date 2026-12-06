@@ -43,6 +43,26 @@ const EDITING_CONTROLS: &[&str] = &[
     "canvas-paste",
     "canvas-cut",
     "canvas-delete",
+    "font-family",
+    "font-size",
+    "font-size-down",
+    "font-size-up",
+    "bold",
+    "italic",
+    "underline",
+    "align-left",
+    "align-center",
+    "align-right",
+    "list-bullet",
+    "list-numbered",
+    "text-color",
+    "edit-text",
+    "selection-crop",
+    "selection-edit-equation",
+    "insert-math-result",
+    "insert-math-worked",
+    "insert-math-live",
+    "insert-math-graph",
 ];
 
 impl NotesView {
@@ -165,9 +185,9 @@ impl NotesView {
                     )
                 {
                     let forward = matches!(event.keystroke.key.as_str(), "right" | "down");
-                    // Document menu items and wheel tools only move focus;
+                    // Context menu items and wheel tools only move focus;
                     // Enter activates.
-                    let menu = ["doc-menu-", "wheel-"]
+                    let menu = ["doc-menu-", "folder-menu-", "canvas-", "wheel-"]
                         .into_iter()
                         .find(|prefix| control_key.starts_with(prefix));
                     if let Some(prefix) = menu {
@@ -357,7 +377,7 @@ impl NotesView {
                 || navigation
                 || self.building_overlay
                 || window_control)
-            && !self.update_preparing
+            && (!self.update_preparing || window_control)
             && self.control_ready(id, cx)
     }
     /// The only overlay is a context menu, which should not dim the window.
@@ -390,9 +410,39 @@ impl NotesView {
                 !self.controller.session().selection.is_empty()
             }
             "canvas-select-all" => !self.controller.page().objects.is_empty(),
-            "delete-folder" => self
+            "folder-menu-delete" => self
                 .folder_menu
                 .is_some_and(|(id, _)| self.controller.folder_deletion_reason(id).is_none()),
+            "edit-text" => {
+                let selection = &self.controller.session().selection;
+                selection.len() == 1
+                    && selection.iter().next().is_some_and(|id| {
+                        matches!(
+                            self.controller.page().objects.get(id).map(AsRef::as_ref),
+                            Some(folio_document::Object::Text(_))
+                        )
+                    })
+            }
+            "font-size-down" | "font-size-up" => {
+                let page = self.controller.page();
+                let selection = &self.controller.session().selection;
+                let text = page.order.iter().find_map(|id| {
+                    if !selection.contains(id) {
+                        return None;
+                    }
+                    match page.objects.get(id)?.as_ref() {
+                        folio_document::Object::Text(t) => Some(t),
+                        _ => None,
+                    }
+                });
+                text.is_some_and(|t| {
+                    if id == "font-size-down" {
+                        t.font_size > 6.01
+                    } else {
+                        t.font_size < 179.99
+                    }
+                })
+            }
             key if key.starts_with("folder-destination-") => {
                 let destination = key
                     .strip_prefix("folder-destination-")

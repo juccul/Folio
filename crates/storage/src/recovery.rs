@@ -17,10 +17,12 @@ pub fn snapshots(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(entries)
 }
 fn read_only(path: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?)
+    )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    Ok(conn)
 }
 fn healthy(path: &Path) -> bool {
     read_only(path)
@@ -78,6 +80,8 @@ pub fn recover(root: &Path) -> Result<RecoveryReport> {
                     }
                 };
                 let mut pages = vec![];
+                let mut seen_pages = HashSet::new();
+                let mut seen_objects = HashSet::new();
                 let mut headers = original
                     .prepare("SELECT header FROM pages WHERE note_id=?1 ORDER BY position")?;
                 for row in headers.query_map([&note], |r| r.get::<_, String>(0))? {
@@ -179,24 +183,69 @@ pub fn recover(root: &Path) -> Result<RecoveryReport> {
                         }
                     }
                     candidate.pages[0].ink_text = annotations;
+                    if !seen_pages.insert(candidate.pages[0].id) {
+                        report.issues.push(format!(
+                            "Duplicate page {} skipped",
+                            candidate.pages[0].id
+                        ));
+                        continue;
+                    }
+                    if candidate
+                        .pages[0]
+                        .order
+                        .iter()
+                        .any(|id| seen_objects.contains(id))
+                    {
+                        report.issues.push(format!(
+                            "Page {} skipped: duplicate object ID across pages",
+                            candidate.pages[0].id
+                        ));
+                        continue;
+                    }
                     if let Err(e) = candidate.validate() {
                         report
                             .issues
                             .push(format!("Page {} skipped: {e}", candidate.pages[0].id));
                     } else {
-                        pages.push(candidate.pages.pop().unwrap());
+                        let page = candidate.pages.pop().unwrap();
+                        seen_objects.extend(page.order.iter().copied());
+                        pages.push(page);
                     }
                 }
                 if pages.is_empty() {
                     report.issues.push(format!("No readable pages in {note}"));
                     continue;
                 }
-                target.save(&Delta::full(&Document {
+                let recovered_doc = Document {
                     version: FORMAT_VERSION,
                     metadata,
                     pages,
-                }))?;
+                };
+                if let Err(e) = recovered_doc.validate() {
+                    report
+                        .issues
+                        .push(format!("Note {note} skipped: {e}"));
+                    continue;
+                }
+                target.save(&Delta::full(&recovered_doc))?;
                 report.recovered_notes += 1;
+            }
+            if let Ok(mut stmt) = original.prepare("SELECT data FROM notebooks")
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+            {
+                for row in rows.flatten() {
+                    if let Ok(notebook) = serde_json::from_str::<Notebook>(&row) {
+                        let _ = target.save_notebook(&notebook);
+                    }
+                }
+            }
+            if let Ok(mut stmt) = original.prepare("SELECT key,data FROM settings")
+                && let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for row in rows.flatten() {
+                    let _ = target.save_setting(&row.0, &row.1);
+                }
             }
             if report.recovered_notes == 0 {
                 return Err(Error::Invalid("No readable notes or healthy snapshot was found. Original files were preserved.".into()));
@@ -221,16 +270,20 @@ pub fn recover(root: &Path) -> Result<RecoveryReport> {
     recovered
 }
 
+fn pdf_references(background: &PdfBackground, keep: &mut HashSet<String>) {
+    keep.insert(background.asset.clone());
+    if let Some(preview) = &background.preview_asset {
+        keep.insert(preview.clone());
+    }
+    if let Some(stem) = background.asset.strip_suffix("-unlocked.pdf") {
+        keep.insert(format!("{stem}.pdf"));
+    }
+}
+
 fn asset_references(document: &Document, keep: &mut HashSet<String>) {
     for page in &document.pages {
         if let Some(background) = &page.properties.pdf {
-            keep.insert(background.asset.clone());
-            if let Some(preview) = &background.preview_asset {
-                keep.insert(preview.clone());
-            }
-            if let Some(stem) = background.asset.strip_suffix("-unlocked.pdf") {
-                keep.insert(format!("{stem}.pdf"));
-            }
+            pdf_references(background, keep);
         }
         for object in page.objects.values() {
             if let Object::Image(image) = object.as_ref() {
@@ -248,12 +301,13 @@ pub fn quarantine_orphans(root: &Path) -> Result<usize> {
     for path in databases {
         let connection = read_only(&path)?;
         // A damaged snapshot prevents cleanup rather than guessing its references.
-        let notes = {
+        // Validate note metadata readability without decompressing every ink stroke.
+        {
             let mut query = connection.prepare("SELECT metadata FROM notes")?;
-            query
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        };
+            for row in query.query_map([], |r| r.get::<_, String>(0))? {
+                let _: NoteMetadata = serde_json::from_str(&row?)?;
+            }
+        }
         let store = Store { connection, path };
         if let Some(preferences) = store.setting::<serde_json::Value>("preferences")?
             && let Some(templates) = preferences.get("templates").and_then(|v| v.as_array())
@@ -266,11 +320,33 @@ pub fn quarantine_orphans(root: &Path) -> Result<usize> {
                 }
             }
         }
-
-        for metadata in notes {
-            let note: NoteMetadata = serde_json::from_str(&metadata)?;
-            if let Some(document) = store.load(note.id)? {
-                asset_references(&document, &mut keep);
+        // Scan page headers directly for PDF backgrounds instead of decoding all strokes.
+        {
+            let mut pages = store.connection.prepare("SELECT header FROM pages")?;
+            for row in pages.query_map([], |r| r.get::<_, String>(0))? {
+                let header: PageHeader = serde_json::from_str(&row?)?;
+                if let Some(background) = &header.properties.pdf {
+                    pdf_references(background, &mut keep);
+                }
+            }
+        }
+        // Only JSON text rows can encode Image objects; binary FLS1 blobs are strokes only.
+        for table in ["objects", "drafts"] {
+            let exists: bool = store.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                continue;
+            }
+            let sql = format!("SELECT data FROM {table} WHERE typeof(data)='text'");
+            let mut query = store.connection.prepare(&sql)?;
+            for row in query.query_map([], |r| r.get::<_, String>(0))? {
+                let object: Object = serde_json::from_str(&row?)?;
+                if let Object::Image(image) = object {
+                    keep.insert(image.asset);
+                }
             }
         }
         let has_history: bool = store.connection.query_row(
@@ -281,9 +357,13 @@ pub fn quarantine_orphans(root: &Path) -> Result<usize> {
         if !has_history {
             continue;
         }
-        let mut history = store.connection.prepare("SELECT command FROM history")?;
-        for row in history.query_map([], |r| r.get::<_, rusqlite::types::Value>(0))? {
-            let command = crate::binary::decode_command_value(row?)?;
+        // Binary FLC1 history blobs encode stroke-only Change::Object commands and
+        // never contain image or PDF references; decode only JSON history records.
+        let mut history = store
+            .connection
+            .prepare("SELECT command FROM history WHERE typeof(command)='text'")?;
+        for row in history.query_map([], |r| r.get::<_, String>(0))? {
+            let command: Command = serde_json::from_str(&row?)?;
             for change in command.changes {
                 match change {
                     Change::Object { before, after, .. } => {
@@ -308,10 +388,7 @@ pub fn quarantine_orphans(root: &Path) -> Result<usize> {
                     Change::Properties { before, after, .. } => {
                         for properties in [before, after] {
                             if let Some(pdf) = properties.pdf {
-                                keep.insert(pdf.asset);
-                                if let Some(preview) = pdf.preview_asset {
-                                    keep.insert(preview);
-                                }
+                                pdf_references(&pdf, &mut keep);
                             }
                         }
                     }
@@ -321,6 +398,9 @@ pub fn quarantine_orphans(root: &Path) -> Result<usize> {
         }
     }
     let assets = root.join("assets");
+    if !assets.is_dir() {
+        return Ok(0);
+    }
     let quarantine = root.join("orphaned-assets");
     std::fs::create_dir_all(&quarantine)?;
     let mut count = 0;
@@ -328,11 +408,19 @@ pub fn quarantine_orphans(root: &Path) -> Result<usize> {
         let entry = entry?;
         let name = entry.file_name();
         if entry.file_type()?.is_file() && !keep.contains(&name.to_string_lossy().into_owned()) {
-            std::fs::rename(
-                entry.path(),
-                quarantine.join(format!("{}-{}", Id::new_v4(), name.to_string_lossy())),
-            )?;
-            count += 1;
+            let target = quarantine.join(format!("{}-{}", Id::new_v4(), name.to_string_lossy()));
+            match std::fs::rename(entry.path(), target) {
+                Ok(()) => count += 1,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    // Skip files transiently held open (e.g. Windows preview/AV handles).
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(count)

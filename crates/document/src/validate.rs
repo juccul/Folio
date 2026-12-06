@@ -37,6 +37,8 @@ impl Document {
                         entry.bounds.min.y,
                         entry.bounds.max.x,
                         entry.bounds.max.y,
+                        entry.bounds.width(),
+                        entry.bounds.height(),
                     ]
                     .iter()
                     .all(|v| v.is_finite())
@@ -155,9 +157,16 @@ impl Document {
                         return Err("Invalid linked mathematical calculation".into());
                     }
                     if let Some(region) = link.ink_region
-                        && (![region.min.x, region.min.y, region.max.x, region.max.y]
-                            .iter()
-                            .all(|v| v.is_finite())
+                        && (![
+                            region.min.x,
+                            region.min.y,
+                            region.max.x,
+                            region.max.y,
+                            region.width(),
+                            region.height(),
+                        ]
+                        .iter()
+                        .all(|v| v.is_finite())
                             || region.width() <= 0.
                             || region.height() <= 0.)
                     {
@@ -191,6 +200,8 @@ impl Document {
                     && (s.raw.is_empty()
                         || s.raw.iter().any(|p| !p.valid())
                         || s.path.is_empty()
+                        || s.fragment_path.as_ref().is_some_and(Vec::is_empty)
+                        || s.refined_path.as_ref().is_some_and(Vec::is_empty)
                         || s.path
                             .iter()
                             .chain(s.fragment_path.iter().flatten().copied())

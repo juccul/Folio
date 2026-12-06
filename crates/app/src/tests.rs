@@ -173,6 +173,11 @@ fn context_paste_places_mixed_objects_at_anchor_and_undoes_once() {
     a.redo();
     assert_eq!(a.page().objects[&id].bounds().min, Point::new(220., 720.));
     a.undo();
+    // Windows clipboard CRLF line endings still decode as Folio objects.
+    let crlf = clipboard.replace('\n', "\r\n");
+    a.paste_text_or_objects_at(crlf, target);
+    assert_eq!(a.page().objects.len(), 4);
+    a.undo();
     a.session_mut().document.metadata.trashed = true;
     a.paste_text_or_objects_at(clipboard, target);
     assert_eq!(a.page().objects, originals);

@@ -82,13 +82,13 @@ impl NotesView {
             anchor.map_or(f32::from(at.x), |r| r.x0 as f32),
             toolbar_bottom,
             (f32::from(size.width), f32::from(size.height)),
-            self.controller.settings.ui_scale,
+            1.,
         );
         // A dialog chosen here turns the dropdown into its page, wider and
         // as tall as the window leaves below it.
         let hosted = self.modal_hosted_in(MenuHost::Tool);
         let (x, width) = if hosted {
-            let wide = width.max(300_f32.min(f32::from(size.width) - 16.));
+            let wide = width.max(300_f32.min((f32::from(size.width) - 16.).max(1.)));
             (x.min((f32::from(size.width) - wide - 8.).max(8.)), wide)
         } else {
             (x, width)
@@ -100,12 +100,16 @@ impl NotesView {
             .top(px(y))
             .w(px(width))
             .grows_from(
-                anchor.map_or((f32::from(at.x) - x) / width, |r| {
-                    ((r.x0 + r.x1) as f32 / 2. - x) / width
+                anchor.map_or((f32::from(at.x) - x) / width.max(1.), |r| {
+                    ((r.x0 + r.x1) as f32 / 2. - x) / width.max(1.)
                 }),
                 0.,
             )
-            .max_h(px(if hosted { f32::from(size.height) - y - 8. } else { height }))
+            .max_h(px(if hosted {
+                (f32::from(size.height) - y - 8.).max(120.)
+            } else {
+                height
+            }))
             .overflow_y_scroll()
             .occlude()
             .rounded(px(theme.corner_md()))
@@ -154,22 +158,35 @@ impl NotesView {
                     // The mode the selection button uses is checked, even
                     // while another tool is in use.
                     let chosen = self.selection_tool == tool;
-                    panel = panel.child(self.menu_row(
-                        id,
-                        format!("{label} selection · {detail}").into(),
-                        div().child(label),
-                        kind,
-                        theme.muted,
-                        check(chosen),
-                        cx,
-                        move |this, w, _| {
-                            this.focus.focus(w);
-                            this.selection_tool = tool;
-                            this.region_selection = None;
-                            this.controller.set_tool(tool);
-                            this.dismiss_popovers();
-                        },
-                    ));
+                    panel = panel.child(
+                        self.control(
+                            id,
+                            format!("{label} selection · {detail}"),
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(icon(kind, theme.muted).size(rems(1.125)))
+                                .child(div().child(label).flex_1().min_w_0().truncate())
+                                .children(check(chosen))
+                                .into_any_element(),
+                            chosen,
+                            cx,
+                            move |this, w, _| {
+                                this.focus.focus(w);
+                                this.selection_tool = tool;
+                                this.region_selection = None;
+                                this.controller.set_tool(tool);
+                                this.dismiss_popovers();
+                            },
+                        )
+                        .w_full()
+                        .justify_start()
+                        .min_h(rems(2.))
+                        .px_2()
+                        .py_1(),
+                    );
                 }
             }
             ToolMenu::Insert => {
@@ -302,7 +319,7 @@ impl NotesView {
                                 .child(div().flex_1().min_w_0().child(label))
                                 .children(check(chosen))
                                 .into_any_element(),
-                            false,
+                            chosen,
                             cx,
                             move |this, _, _| {
                                 let mut style = this.controller.style.clone();

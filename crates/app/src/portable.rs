@@ -37,12 +37,50 @@ impl Drop for Stage {
     }
 }
 fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && !Path::new(name).is_absolute()
-        && Path::new(name)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-        && !name.contains('\\')
+    if name.is_empty() || Path::new(name).is_absolute() || name.contains('\\') {
+        return false;
+    }
+    for component in Path::new(name).components() {
+        let Component::Normal(part) = component else {
+            return false;
+        };
+        let Some(part) = part.to_str() else {
+            return false;
+        };
+        // Reject Windows trailing dots/spaces and reserved DOS device names.
+        if part.ends_with(' ') || part.ends_with('.') {
+            return false;
+        }
+        let stem = part.split('.').next().unwrap_or("");
+        if matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return false;
+        }
+    }
+    true
 }
 /// File pickers must never publish exports over the active database or assets.
 /// Copies at the library root use their usual extension; other locations are external.
@@ -62,7 +100,11 @@ pub(super) fn protect_library_destination(
         .ok_or("Choose an export file name")?;
     let resolved = parent.join(name);
     if resolved.starts_with(&root)
-        && (parent != root || resolved.extension().and_then(|s| s.to_str()) != Some(extension))
+        && (parent != root
+            || resolved
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case(extension)))
     {
         return Err("Choose a file outside the library's database and asset directories, or use the normal export extension at the library root".into());
     }
@@ -251,7 +293,7 @@ fn read_archive(path: &Path, stage: &Path, kind: &str) -> Result<Manifest, Strin
         if copied != size {
             return Err("Truncated archive entry".into());
         }
-        output.sync_all().map_err(|e| e.to_string())?;
+        output.flush().map_err(|e| e.to_string())?;
     }
     // Tar stops at its end marker. Drain the decoder so gzip CRC/truncation
     // errors in the trailer cannot be hidden by a complete tar payload.
@@ -305,6 +347,20 @@ fn references(document: &Document) -> HashSet<String> {
     }
     assets
 }
+fn required_references(document: &Document) -> HashSet<String> {
+    let mut assets = HashSet::new();
+    for page in &document.pages {
+        if let Some(pdf) = &page.properties.pdf {
+            assets.insert(pdf.asset.clone());
+        }
+        for object in page.objects.values() {
+            if let Object::Image(image) = object.as_ref() {
+                assets.insert(image.asset.clone());
+            }
+        }
+    }
+    assets
+}
 pub fn export_notebook(
     document: &Document,
     assets: &Path,
@@ -312,26 +368,22 @@ pub fn export_notebook(
 ) -> Result<(), String> {
     document.validate()?;
     let stage = Stage::new(&std::env::temp_dir())?;
-    let mut document = document.clone();
-    for page in &mut document.pages {
-        if let Some(pdf) = &mut page.properties.pdf
-            && pdf
-                .preview_asset
-                .as_ref()
-                .is_some_and(|name| !assets.join(name).is_file())
-        {
-            pdf.preview_asset = None;
-        }
-    }
     let data = stage.0.join("document.json");
     // Stream large notebooks instead of holding a second complete JSON payload.
+    // Preserve `pdf.preview_asset` names even when lazy previews have not yet been
+    // rendered; only existing preview PNGs are bundled, and missing ones regenerate
+    // from the bundled PDF after import.
     let mut output = BufWriter::new(File::create(&data).map_err(|e| e.to_string())?);
-    serde_json::to_writer(&mut output, &document).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut output, document).map_err(|e| e.to_string())?;
     output.flush().map_err(|e| e.to_string())?;
     drop(output);
     let mut files = BTreeMap::from([("document.json".into(), data)]);
-    for name in references(&document) {
+    let required = required_references(document);
+    for name in references(document) {
         let path = folio_export::asset_path(assets, &name).map_err(|e| e.to_string())?;
+        if !required.contains(&name) && !path.is_file() {
+            continue;
+        }
         files.insert(format!("assets/{name}"), path);
         if let Some(stem) = name.strip_suffix("-unlocked.pdf") {
             let original = format!("{stem}.pdf");
@@ -357,22 +409,26 @@ pub fn import_notebook(path: &Path, assets: &Path) -> Result<Document, String> {
     )
     .map_err(|e| e.to_string())?;
     document.validate()?;
-    for name in references(&document) {
+    for name in required_references(&document) {
         if !manifest.files.contains_key(&format!("assets/{name}")) {
             return Err("Notebook archive is missing an asset".into());
         }
     }
     let namespace = Id::new_v4();
     let mut names = HashMap::new();
-    for name in manifest
+    let mut used = HashSet::new();
+    for (index, name) in manifest
         .files
         .keys()
         .filter_map(|name| name.strip_prefix("assets/"))
+        .enumerate()
     {
-        names.insert(
-            name.to_owned(),
-            format!("{namespace}-{}", name.replace('/', "-")),
-        );
+        let mut target = format!("{namespace}-{}", name.replace('/', "-"));
+        if !used.insert(target.clone()) {
+            target = format!("{namespace}-{index}-{}", name.replace('/', "-"));
+            used.insert(target.clone());
+        }
+        names.insert(name.to_owned(), target);
     }
     let old_cover = document.metadata.cover_page;
     document.metadata.id = Id::new_v4();
@@ -390,7 +446,12 @@ pub fn import_notebook(path: &Path, assets: &Path) -> Result<Document, String> {
         }
         if let Some(pdf) = &mut page.properties.pdf {
             pdf.asset = names[&pdf.asset].clone();
-            pdf.preview_asset = pdf.preview_asset.as_ref().map(|name| names[name].clone());
+            pdf.preview_asset = pdf.preview_asset.as_ref().map(|name| {
+                names
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{namespace}-page-{}.png", pdf.page))
+            });
         }
         for object in page.objects.values_mut() {
             if let Object::Image(image) = Arc::make_mut(object) {
@@ -400,17 +461,28 @@ pub fn import_notebook(path: &Path, assets: &Path) -> Result<Document, String> {
     }
     document.validate()?;
     fs::create_dir_all(assets).map_err(|e| e.to_string())?;
-    for (old, new) in names {
-        let from = stage.0.join("assets").join(old);
-        let to = assets.join(new);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to)
-            .map_err(|e| e.to_string())?;
-        std::io::copy(&mut File::open(from).map_err(|e| e.to_string())?, &mut file)
-            .map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+    let mut copied = Vec::new();
+    let copy_result = (|| -> Result<(), String> {
+        for (old, new) in names {
+            let from = stage.0.join("assets").join(old);
+            let to = assets.join(new);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&to)
+                .map_err(|e| e.to_string())?;
+            copied.push(to);
+            std::io::copy(&mut File::open(from).map_err(|e| e.to_string())?, &mut file)
+                .map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = copy_result {
+        for path in copied {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
     }
     folio_platform::sync_directory(assets).map_err(|e| e.to_string())?;
     Ok(document)
@@ -435,7 +507,10 @@ pub fn restore(path: &Path, destination: &Path) -> Result<(), String> {
                 .into(),
         );
     }
-    let parent = destination.parent().ok_or("Choose a restore destination")?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let stage = Stage::new(parent)?;
     let manifest = read_archive(path, &stage.0, "library")?;
     if manifest.files.keys().any(|name| {
@@ -669,6 +744,10 @@ mod tests {
         assert!(!target.exists());
         assert!(!valid_name("../escape"));
         assert!(!valid_name("/absolute"));
+        assert!(!valid_name("assets/CON.png"));
+        assert!(!valid_name("assets/nul"));
+        assert!(!valid_name("assets/trailing."));
+        assert!(!valid_name("assets/space "));
         let bytes = fs::read(&archive).unwrap();
         fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
         assert!(restore(&archive, &target).is_err());

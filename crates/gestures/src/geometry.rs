@@ -60,7 +60,7 @@ pub(crate) fn traversal_axis(points: &[Point]) -> Point {
 /// samples. Resample by arc length without modifying the document's raw ink.
 pub(crate) fn resample(points: &[Point], count: usize) -> Vec<Point> {
     let total = length(points);
-    if total <= 0.01 {
+    if !total.is_finite() || total <= 0.01 {
         return points.to_vec();
     }
     let mut out = Vec::with_capacity(count);
@@ -87,11 +87,14 @@ pub(crate) fn resample(points: &[Point], count: usize) -> Vec<Point> {
 }
 
 pub(crate) fn segment_distance(a: Point, b: Point, c: Point, d: Point) -> f32 {
-    let cross =
-        |a: Point, b: Point, p: Point| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    let cross = |a: Point, b: Point, p: Point| {
+        (b.x as f64 - a.x as f64) * (p.y as f64 - a.y as f64)
+            - (b.y as f64 - a.y as f64) * (p.x as f64 - a.x as f64)
+    };
+    let opposite = |u: f64, v: f64| (u <= 0. && v >= 0.) || (u >= 0. && v <= 0.);
     if Rect::from_points([a, b]).intersects(Rect::from_points([c, d]))
-        && cross(a, b, c) * cross(a, b, d) <= 0.
-        && cross(c, d, a) * cross(c, d, b) <= 0.
+        && opposite(cross(a, b, c), cross(a, b, d))
+        && opposite(cross(c, d, a), cross(c, d, b))
     {
         return 0.;
     }

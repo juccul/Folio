@@ -1,25 +1,75 @@
 use super::*;
-fn sample(style: &folio_document::PenStyle) -> Div {
-    let mut builder = folio_ink::StrokeBuilder::new(style.clone());
-    for i in 0..=24 {
-        let t = i as f32 / 24.;
-        builder.push(folio_document::StrokePoint::new(
-            DocPoint::new(12. + 136. * t, 24. + 8. * (t * std::f32::consts::TAU).sin()),
-            0.2 + 0.7 * t,
-            i * 16,
-        ));
-    }
-    let mut path = PathBuilder::fill();
-    for contour in folio_ink::outline(builder.path()) {
-        if let Some(first) = contour.first() {
-            path.move_to(point(px(first.x), px(first.y)));
-            for p in contour.iter().skip(1) {
-                path.line_to(point(px(p.x), px(p.y)));
-            }
-            path.close();
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SampleKey {
+    tool: u8,
+    width: u32,
+    stabilization: u32,
+    pressure_gamma: u32,
+}
+
+impl SampleKey {
+    fn from_style(style: &folio_document::PenStyle) -> Self {
+        let tool = match style.tool {
+            folio_document::InkTool::Ballpoint => 0,
+            folio_document::InkTool::Fountain => 1,
+            folio_document::InkTool::Pencil => 2,
+            folio_document::InkTool::Marker => 3,
+            folio_document::InkTool::Highlighter => 4,
+        };
+        Self {
+            tool,
+            width: style.width.to_bits(),
+            stabilization: style.stabilization.to_bits(),
+            pressure_gamma: style.pressure_gamma.to_bits(),
         }
     }
-    let path = path.build().ok();
+}
+
+thread_local! {
+    static SAMPLE_PATHS: RefCell<HashMap<SampleKey, Option<Path<Pixels>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn sample_path(style: &folio_document::PenStyle) -> Option<Path<Pixels>> {
+    let key = SampleKey::from_style(style);
+    SAMPLE_PATHS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let mut builder = folio_ink::StrokeBuilder::new(style.clone());
+        for i in 0..=24 {
+            let t = i as f32 / 24.;
+            builder.push(folio_document::StrokePoint::new(
+                DocPoint::new(12. + 136. * t, 24. + 8. * (t * std::f32::consts::TAU).sin()),
+                0.2 + 0.7 * t,
+                i * 16,
+            ));
+        }
+        let mut path = PathBuilder::fill();
+        for contour in folio_ink::outline(builder.path()) {
+            if let Some(first) = contour.first() {
+                path.move_to(point(px(first.x), px(first.y)));
+                for p in contour.iter().skip(1) {
+                    path.line_to(point(px(p.x), px(p.y)));
+                }
+                path.close();
+            }
+        }
+        let built = path.build().ok();
+        cache.insert(key, built.clone());
+        built
+    })
+}
+
+fn sample(style: &folio_document::PenStyle) -> Div {
+    let path = sample_path(style);
     let mut color = rgb(style.color.rgb());
     color.a = style.opacity;
     div()

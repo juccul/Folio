@@ -44,12 +44,12 @@ impl SearchResult {
 }
 pub fn search(conn: &Connection, query: &str) -> rusqlite::Result<Vec<SearchResult>> {
     let mut expression = String::with_capacity(query.len());
-    for (index, token) in query.split_whitespace().enumerate() {
+    for (index, token) in query.split_whitespace().take(32).enumerate() {
         if index > 0 {
             expression.push_str(" AND ");
         }
         expression.push('"');
-        for character in token.chars() {
+        for character in token.chars().filter(|&c| c != '\0') {
             expression.push(character);
             if character == '"' {
                 expression.push('"');
@@ -101,6 +101,7 @@ impl TextMatcher {
         Self {
             terms: query
                 .split_whitespace()
+                .take(32)
                 .map(|term| {
                     fold(term)
                         .split(|character: char| !character.is_alphanumeric())

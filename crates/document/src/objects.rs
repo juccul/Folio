@@ -139,11 +139,24 @@ impl InkStroke {
             return expand_brush_bounds(bounds, self.path.max_radius(), self.transform);
         }
         let mut radius = 0.0_f32;
-        let path = self.display_path();
-        let bounds = Rect::from_points(path.iter().map(|point| {
-            radius = radius.max(point.radius);
-            self.transform.apply(point.position)
-        }));
+        let bounds = if self.refinement_enabled
+            && let Some(refined) = self.refined_path.as_deref()
+        {
+            Rect::from_points(refined.iter().map(|point| {
+                radius = radius.max(point.radius);
+                self.transform.apply(point.position)
+            }))
+        } else if let Some(fragment) = self.fragment_path.as_deref() {
+            Rect::from_points(fragment.iter().map(|point| {
+                radius = radius.max(point.radius);
+                self.transform.apply(point.position)
+            }))
+        } else {
+            Rect::from_points(self.path.iter().map(|point| {
+                radius = radius.max(point.radius);
+                self.transform.apply(point.position)
+            }))
+        };
         expand_brush_bounds(bounds, radius, self.transform)
     }
     pub fn display_path(&self) -> std::borrow::Cow<'_, [PathPoint]> {
@@ -229,7 +242,7 @@ impl TextBlock {
         let sx = t.a.hypot(t.b).max(0.001);
         let sy = t.c.hypot(t.d).max(0.001);
         let origin = t.apply(self.rect.min);
-        let angle = self.transform.b.atan2(self.transform.a);
+        let angle = t.b.atan2(t.a);
         let (sin, cos) = angle.sin_cos();
         self.rect = Rect::new(
             0.,

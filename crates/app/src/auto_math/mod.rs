@@ -424,10 +424,6 @@ impl Controller {
         {
             return;
         }
-        let pack = self.recognition_pack();
-        if !folio_recognition::Engine::pack_ready(&pack) {
-            return;
-        }
         let consumed_lhs = self.active_consumed_lhs_ids();
         let Some(candidate) = detect_equals_equation(
             self.session(),
@@ -439,6 +435,10 @@ impl Controller {
         };
         let pair = canonical_pair(candidate.eq_ids.0, candidate.eq_ids.1);
         if self.pair_already_solved(pair) {
+            return;
+        }
+        let pack = self.recognition_pack();
+        if !folio_recognition::Engine::pack_ready(&pack) {
             return;
         }
         let variables = self.math_variables().unwrap_or_default();
@@ -570,17 +570,24 @@ impl Controller {
                 context_latex: done.context_latex,
                 context_vector: done.context_vector,
             });
-            // Keep tracking sets bounded in long sessions without discarding recent rows.
-            if self.auto_math_solved_eqs.len() > 256 {
-                self.auto_math_solved_eqs.clear();
-                self.auto_math_solved_eqs.insert(pair);
-            }
-            if self.auto_math_generated_ids.len() > 2048 {
-                self.auto_math_generated_ids.clear();
-            }
+            // Keep tracking sets bounded in long sessions while preserving every active row.
             if self.auto_math_solved_rows.len() > 128 {
                 let excess = self.auto_math_solved_rows.len() - 128;
                 self.auto_math_solved_rows.drain(0..excess);
+            }
+            if self.auto_math_solved_eqs.len() > 256 {
+                self.auto_math_solved_eqs = self
+                    .auto_math_solved_rows
+                    .iter()
+                    .map(|row| canonical_pair(row.eq_ids.0, row.eq_ids.1))
+                    .collect();
+            }
+            if self.auto_math_generated_ids.len() > 2048 {
+                self.auto_math_generated_ids = self
+                    .auto_math_solved_rows
+                    .iter()
+                    .flat_map(|row| row.answer_ids.iter().copied())
+                    .collect();
             }
             self.commit("Auto-solve math", changes);
             if !self.settings.reduce_motion && !synthesized.reveals.is_empty() {

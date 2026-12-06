@@ -52,7 +52,7 @@ fn main() -> anyhow::Result<()> {
             );
         }
     };
-    let args: Vec<_> = std::env::args().collect();
+    let args: Vec<_> = std::env::args_os().collect();
     if args.iter().any(|s| s == "--version" || s == "-V") {
         println!("Folio {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -63,7 +63,7 @@ fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let mut data_dir = folio_platform::data_dir();
+    let mut data_dir: Option<PathBuf> = None;
     let mut explicit_path = std::env::var_os("FOLIO_DATA_DIR").is_some();
     let mut files = vec![];
     let mut rune_args = Vec::new();
@@ -75,43 +75,46 @@ fn main() -> anyhow::Result<()> {
     let mut restart_after_update = false;
     let mut args = args.iter().skip(1);
     while let Some(argument) = args.next() {
-        match argument.as_str() {
-            "--data-dir" => {
+        match argument.to_str() {
+            Some("--data-dir") => {
                 explicit_cli_path = true;
                 explicit_path = true;
-                data_dir = PathBuf::from(
+                data_dir = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| anyhow::anyhow!("--data-dir requires a path"))?,
-                )
+                ));
             }
-            "--open-note" => {
-                open_note = Some(
-                    args.next()
-                        .ok_or_else(|| anyhow::anyhow!("--open-note requires a document UUID"))?
-                        .parse()?,
-                )
+            Some("--open-note") => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--open-note requires a document UUID"))?
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("--open-note UUID must be UTF-8"))?;
+                open_note = Some(raw.parse()?);
             }
-            value if RUNE_FLAGS.iter().any(|(name, _)| *name == value) => {
+            Some(value) if RUNE_FLAGS.iter().any(|(name, _)| *name == value) => {
                 rune_args.push(value.to_owned());
                 if RUNE_FLAGS
                     .iter()
                     .any(|(name, takes)| *name == value && *takes)
                 {
-                    rune_args.push(
-                        args.next()
-                            .ok_or_else(|| anyhow::anyhow!("{value} requires a value"))?
-                            .clone(),
-                    );
+                    let next = args
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("{value} requires a value"))?
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("{value} value must be UTF-8"))?;
+                    rune_args.push(next.to_owned());
                 }
             }
-            "--smoke-titlebar" => titlebar_smoke = true,
-            "--new-note" => new_note = true,
-            "--recover" => recover = true,
-            "--restart-after-update" => restart_after_update = true,
-            value if value.starts_with('-') => anyhow::bail!("Unknown option: {value}"),
-            value => files.push(PathBuf::from(value)),
+            Some("--smoke-titlebar") => titlebar_smoke = true,
+            Some("--new-note") => new_note = true,
+            Some("--recover") => recover = true,
+            Some("--restart-after-update") => restart_after_update = true,
+            Some(value) if value.starts_with('-') => anyhow::bail!("Unknown option: {value}"),
+            _ => files.push(PathBuf::from(argument)),
         }
     }
+    let mut data_dir = data_dir.unwrap_or_else(folio_platform::data_dir);
     if titlebar_smoke {
         anyhow::ensure!(
             explicit_cli_path,
@@ -167,7 +170,7 @@ fn main() -> anyhow::Result<()> {
             .name("folio-startup".into())
             .spawn(move || {
             if !explicit_path
-                && data_dir != folio_platform::default_data_dir()
+                && !folio_platform::same_directory(&data_dir, &folio_platform::default_data_dir())
                 && !data_dir.join("notes.sqlite3").is_file()
             {
                 Err(format!(

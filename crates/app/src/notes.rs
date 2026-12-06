@@ -256,6 +256,9 @@ impl Controller {
         self.pending_navigation = None;
         let id = self.duplicate_loaded_note(self.active);
         self.activate_note(id);
+        self.end_temporary_selection();
+        self.follow_read_only();
+        self.search_highlights.clear();
     }
     pub(crate) fn duplicate_loaded_note(&mut self, source: Id) -> Id {
         let old = self.sessions[&source].document.clone();

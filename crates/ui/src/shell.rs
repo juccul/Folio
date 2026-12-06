@@ -110,11 +110,13 @@ fn view_fn(s: &AppState, cx: &mut rune::Cx<AppState>) -> rune::El {
         .instant_changes()
         // Subtle fade when hover tints enter and leave across the UI.
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
-        .on_layout(|s: &mut AppState, r: [f32; 4]| {
+        .on_layout_tx(|s: &mut AppState, r: [f32; 4], tx: &mut rune::Tx| {
             let view = s.view.get_mut();
             let size = size(px(r[2]), px(r[3]));
             if view.viewport != size {
                 view.viewport = size;
+            } else {
+                tx.live_only();
             }
         })
         .on_pointer_move_local(
@@ -128,7 +130,17 @@ fn view_fn(s: &AppState, cx: &mut rune::Cx<AppState>) -> rune::El {
             },
         )
         .on_window_focus(|s: &mut AppState, focused: bool, _tx: &mut rune::Tx| {
-            s.view.get_mut().window_hovered = focused;
+            let view = s.view.get_mut();
+            view.window_hovered = focused;
+            if !focused {
+                view.pen_in_range = false;
+                view.pinching = false;
+                view.wheel_key_held = false;
+                if view.mouse_pan {
+                    view.mouse_pan = false;
+                    view.controller.cancel();
+                }
+            }
         })
         .on_drop_files(
             |s: &mut AppState, files: &[std::path::PathBuf], tx: &mut rune::Tx| {
@@ -228,6 +240,16 @@ fn on_close(s: &mut AppState, tx: &mut rune::Tx) {
     }
 }
 
+/// Runs on OS session end (Windows logoff/shutdown) and programmatic `tx.quit()`,
+/// where `on_close` is bypassed; commits inline edits and flushes pending saves.
+fn on_quit(s: &mut AppState, _tx: &mut rune::Tx) {
+    let view = s.view.get_mut();
+    let mut cx = Context::fresh();
+    view.commit_inline_text(&mut cx);
+    view.store_workspace();
+    let _ = view.controller.flush();
+}
+
 /// The id the window reports to the desktop (Wayland `app_id`, X11 `WM_CLASS`), so
 /// compositors match it to the `.desktop` entry and its icon.
 pub(crate) const APP_ID: &str = "io.github.folio.Notes";
@@ -273,6 +295,7 @@ pub fn run(
         })
         .keep_running()
         .on_close(on_close)
+        .on_quit(on_quit)
         .run();
 }
 

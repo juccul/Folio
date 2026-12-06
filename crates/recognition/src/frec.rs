@@ -81,7 +81,7 @@ impl FrecFile {
         }
         let header: Header = serde_json::from_slice(&mmap[12..12 + hdr_len])
             .map_err(|e| format!("Invalid recognition model metadata: {e}"))?;
-        // Validate every tensor slice fits inside mmap and has valid alignment.
+        // Validate every tensor slice fits inside mmap, matches its shape, and has valid alignment.
         for (name, t) in &header.tensors {
             let end = t
                 .offset
@@ -89,6 +89,25 @@ impl FrecFile {
                 .ok_or_else(|| format!("Overflow in tensor {name}"))?;
             if end > mmap.len() {
                 return Err(format!("Tensor {name} exceeds file bounds"));
+            }
+            let elems = t
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+                .ok_or_else(|| format!("Shape overflow in tensor {name}"))?;
+            let elem_bytes = match t.dtype.as_str() {
+                "f32" => 4usize,
+                "i8_row" => 1usize,
+                _ => 1usize,
+            };
+            let expected_len = elems
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| format!("Byte length overflow in tensor {name}"))?;
+            if (t.dtype == "f32" || t.dtype == "i8_row") && t.len != expected_len {
+                return Err(format!(
+                    "Tensor {name} length {} does not match shape {:?} ({expected_len} bytes)",
+                    t.len, t.shape
+                ));
             }
             if t.dtype == "f32" && (t.len % 4 != 0 || t.offset % 4 != 0) {
                 return Err(format!("Unaligned f32 tensor {name}"));
@@ -133,13 +152,24 @@ impl FrecFile {
             return Err(format!("Expected 2D weight for {name}"));
         }
         let (out_dim, in_dim) = (desc.shape[0], desc.shape[1]);
+        let expected_elems = out_dim
+            .checked_mul(in_dim)
+            .ok_or_else(|| format!("Weight dimension overflow for {name}"))?;
         match desc.dtype.as_str() {
             "f32" => {
-                let data: &[f32] = bytemuck::cast_slice(&self.mmap[desc.offset..desc.offset + desc.len]);
+                let data: &[f32] =
+                    bytemuck::cast_slice(&self.mmap[desc.offset..desc.offset + desc.len]);
+                if data.len() != expected_elems {
+                    return Err(format!("Weight length mismatch for {name}"));
+                }
                 Ok(WeightMatrix::F32 { data, out_dim, in_dim })
             }
             "i8_row" => {
-                let data: &[i8] = bytemuck::cast_slice(&self.mmap[desc.offset..desc.offset + desc.len]);
+                let data: &[i8] =
+                    bytemuck::cast_slice(&self.mmap[desc.offset..desc.offset + desc.len]);
+                if data.len() != expected_elems {
+                    return Err(format!("Weight length mismatch for {name}"));
+                }
                 let so = desc.scale_offset.ok_or_else(|| format!("Missing scale_offset for {name}"))?;
                 let sl = desc.scale_len.ok_or_else(|| format!("Missing scale_len for {name}"))?;
                 let scales: &[f32] = bytemuck::cast_slice(&self.mmap[so..so + sl]);

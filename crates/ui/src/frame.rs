@@ -243,9 +243,12 @@ impl NotesView {
             });
         let tool_menu = tool_menu.or_else(|| self.transitions.borrow().closed("tool-menu"));
         root = root.child(overlay_layer("tool-menu", tool_menu));
-        // The tour fills the whole window, title bar and all (an error
-        // shows over the body instead, until it is dismissed).
-        let tour = (self.tour.is_some() && self.controller.error.is_none()).then(|| {
+        // The tour fills the whole window, title bar and all (an error or
+        // modal prompt shows over the body instead, until it is dismissed).
+        let tour = (self.tour.is_some()
+            && self.controller.error.is_none()
+            && self.modal.is_none())
+        .then(|| {
             self.building_overlay = true;
             self.accessibility.begin();
             self.tour_panel(window, cx).into_any_element()
@@ -1233,8 +1236,7 @@ impl NotesView {
         }
         workspace = workspace.child(center);
         if self.controller.math_session.is_some() {
-            let floating =
-                f32::from(window.viewport_size().width) / self.controller.settings.ui_scale < 1100.;
+            let floating = f32::from(window.viewport_size().width) < 1100.;
             let panel = self.math_panel(window, cx).when(floating, |panel| {
                 panel
                     .absolute()

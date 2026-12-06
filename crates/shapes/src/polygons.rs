@@ -191,7 +191,8 @@ pub(crate) fn closed(points: &[Point]) -> Option<Fit> {
         if error > 0.033 || worst > 0.075 {
             continue;
         }
-        let near_square = (r.width() / r.height() - 1.).abs() < 0.2;
+        let ratio = r.width().max(r.height()) / r.width().min(r.height()).max(1e-8);
+        let near_square = ratio < 1.2;
         let quarter = angle.rem_euclid(FRAC_PI_2);
         let kind = if near_square && (quarter - FRAC_PI_4).abs() < 0.20 {
             ShapeKind::Diamond
@@ -232,7 +233,9 @@ pub(crate) fn polyline(points: &[Point]) -> Option<Fit> {
     if !(3..=7).contains(&vertices.len()) {
         return None;
     }
-    if vertices.windows(2).any(|p| p[0].distance(p[1]) < 0.10) {
+    if vertices.windows(2).any(|p| p[0].distance(p[1]) < 0.10)
+        || (closed && vertices[0].distance(*vertices.last().unwrap()) < 0.10)
+    {
         return None;
     }
     let (error, worst) = geometry::residual(points, &vertices, closed);

@@ -482,10 +482,12 @@ impl RenderImage {
         }
         let mut bgra = if let Some(pixels) = self.pixels.lock().expect("image pixels").as_ref() {
             pixels.rgba()
-        } else {
-            let mut rgba = self.pixmap().data().to_vec();
+        } else if let Some(pixmap) = self.pixmap() {
+            let mut rgba = pixmap.data().to_vec();
             crate::graph::unpremultiply(&mut rgba);
             rgba
+        } else {
+            return f(None);
         };
         for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
@@ -494,11 +496,11 @@ impl RenderImage {
     }
     /// The premultiplied image, remade from the pixels when they replaced it
     /// (a rotated canvas paints with it), and kept from then on.
-    pub fn pixmap(&self) -> Arc<sk::Pixmap> {
+    pub fn pixmap(&self) -> Option<Arc<sk::Pixmap>> {
         // Never wait for the pixels while holding the pixmap: `pixels` takes
         // them in the other order.
         if let Some(pixmap) = &*self.pixmap.lock().expect("image pixmap") {
-            return pixmap.clone();
+            return Some(pixmap.clone());
         }
         let rgba = self
             .pixels
@@ -507,17 +509,18 @@ impl RenderImage {
             .as_ref()
             .map(|p| p.rgba())
             .unwrap_or_default();
-        let mut pixmap = sk::Pixmap::new(self.width.max(1), self.height.max(1))
-            .expect("image dimensions");
+        let mut pixmap = sk::Pixmap::new(self.width.max(1), self.height.max(1))?;
         for (dst, src) in pixmap.pixels_mut().iter_mut().zip(rgba.as_chunks::<4>().0) {
             *dst = sk::ColorU8::from_rgba(src[0], src[1], src[2], src[3]).premultiply();
         }
         let pixmap = Arc::new(pixmap);
-        self.pixmap
-            .lock()
-            .expect("image pixmap")
-            .get_or_insert(pixmap)
-            .clone()
+        Some(
+            self.pixmap
+                .lock()
+                .expect("image pixmap")
+                .get_or_insert(pixmap)
+                .clone(),
+        )
     }
     /// The image as Rune pixels (straight alpha).
     pub fn pixels(&self) -> rune::Pixels {
@@ -644,14 +647,30 @@ impl ImageSource {
             ImageSource::Path(path) => {
                 let decoder = file_image_decoder();
                 let mut cache = decoder.cache.lock().expect("image cache");
-                if let Some(state) = cache.get(path) {
+                if let Some(state) = cache.get_mut(path) {
                     return match state {
                         FileImageState::Pending(_) => None,
-                        FileImageState::Ready(_, img) => img.clone(),
+                        FileImageState::Ready(used, img) => {
+                            *used = decoder
+                                .next_gen
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            img.clone()
+                        }
                     };
                 }
-                if cache.len() >= 64 {
-                    cache.retain(|_, state| matches!(state, FileImageState::Pending(_)));
+                while cache.len() >= 96 {
+                    let Some(oldest) = cache
+                        .iter()
+                        .filter_map(|(key, state)| match state {
+                            FileImageState::Ready(used, _) => Some((*used, key)),
+                            FileImageState::Pending(_) => None,
+                        })
+                        .min_by_key(|(used, _)| *used)
+                        .map(|(_, key)| key.clone())
+                    else {
+                        break;
+                    };
+                    cache.remove(&oldest);
                 }
                 let generation = decoder
                     .next_gen
@@ -872,7 +891,7 @@ pub struct Raster {
     width: f32,
     height: f32,
     scale: f32,
-    clips: Vec<sk::Rect>,
+    clips: Vec<Option<sk::Rect>>,
     items: Vec<Item>,
     run: Vec<(Op, Option<sk::Rect>)>,
     run_bounds: Option<sk::Rect>,
@@ -897,9 +916,16 @@ impl Raster {
     fn full(&self) -> sk::Rect {
         sk::Rect::from_xywh(0., 0., self.width, self.height).expect("canvas rect")
     }
+    /// The active clip rectangle, or `None` when the clip is empty and culls all drawing.
+    fn clip_area(&self) -> Option<sk::Rect> {
+        match self.clips.last() {
+            Some(rect) => *rect,
+            None => Some(self.full()),
+        }
+    }
     /// The current clip, unless it leaves the whole canvas visible.
     fn clip(&self) -> Option<sk::Rect> {
-        self.clips.last().copied().filter(|c| {
+        self.clip_area().filter(|c| {
             !(c.left() <= 0.5
                 && c.top() <= 0.5
                 && c.right() >= self.width - 0.5
@@ -909,8 +935,10 @@ impl Raster {
     /// Adds a CPU operation that paints within device `bounds` (`None`:
     /// anywhere) to the current run.
     fn record(&mut self, op: Op, bounds: Option<sk::Rect>) {
+        let Some(area) = self.clip_area() else {
+            return;
+        };
         let clip = self.clip();
-        let area = clip.unwrap_or(self.full());
         let bounds = match bounds {
             Some(b) => b.outset(2., 2.).and_then(|b| b.intersect(&area)),
             None => Some(area),
@@ -1026,7 +1054,21 @@ impl Raster {
                     )
                 }
                 Op::Svg { tree, transform } => {
-                    resvg::render(&tree, shift(transform), &mut pixmap.as_mut())
+                    if let Some(mask) = mask {
+                        if let Some(mut temp) = sk::Pixmap::new(w, h) {
+                            resvg::render(&tree, shift(transform), &mut temp.as_mut());
+                            pixmap.draw_pixmap(
+                                0,
+                                0,
+                                temp.as_ref(),
+                                &sk::PixmapPaint::default(),
+                                sk::Transform::identity(),
+                                Some(mask),
+                            );
+                        }
+                    } else {
+                        resvg::render(&tree, shift(transform), &mut pixmap.as_mut());
+                    }
                 }
             }
         }
@@ -1166,7 +1208,9 @@ impl Raster {
         if x1 <= x0 || y1 <= y0 || !x0.is_finite() || !y1.is_finite() {
             return;
         }
-        let area = self.clips.last().copied().unwrap_or(self.full());
+        let Some(area) = self.clip_area() else {
+            return;
+        };
         let dest = sk::Rect::from_ltrb(x0 * s, y0 * s, x1 * s, y1 * s);
         let Some(dest) = dest.filter(|d| d.intersect(&area).is_some()) else {
             return;
@@ -1216,16 +1260,19 @@ impl Raster {
         .and_then(|r| r.transform(t)) else {
             return true;
         };
-        if let Some(clip) = self.clips.last() {
+        if !self.clips.is_empty() {
+            let Some(clip) = self.clip_area() else {
+                return true;
+            };
             let inside = dest.left() >= clip.left()
                 && dest.top() >= clip.top()
                 && dest.right() <= clip.right()
                 && dest.bottom() <= clip.bottom();
             if !inside {
                 if radii != [0.; 4] || border.is_some() {
-                    return dest.intersect(clip).is_none();
+                    return dest.intersect(&clip).is_none();
                 }
-                match dest.intersect(clip) {
+                match dest.intersect(&clip) {
                     Some(r) => dest = r,
                     None => return true,
                 }
@@ -1252,21 +1299,22 @@ impl Raster {
         true
     }
     pub fn push_clip(&mut self, bounds: Bounds<Pixels>) {
-        let rect = sk::Rect::from_xywh(
-            bounds.origin.x.0,
-            bounds.origin.y.0,
-            bounds.size.width.0.max(0.),
-            bounds.size.height.0.max(0.),
-        )
-        .and_then(|r| r.transform(self.transform));
-        let parent = self.clips.last().copied().unwrap_or(self.full());
-        let clip = match rect {
-            Some(r) => r
-                .intersect(&parent)
-                .unwrap_or(sk::Rect::from_xywh(0., 0., 0.1, 0.1).unwrap()),
-            None => parent,
+        let Some(parent) = self.clip_area() else {
+            self.clips.push(None);
+            return;
         };
-        self.clips.push(clip);
+        let rect = if bounds.size.width.0 > 0. && bounds.size.height.0 > 0. {
+            sk::Rect::from_xywh(
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            )
+            .and_then(|r| r.transform(self.transform))
+        } else {
+            None
+        };
+        self.clips.push(rect.and_then(|r| r.intersect(&parent)));
     }
     pub fn pop_clip(&mut self) {
         self.clips.pop();
@@ -1294,7 +1342,9 @@ impl Raster {
         let Some(dest) = sk::Rect::from_xywh(0., 0., w, h).and_then(|r| r.transform(t)) else {
             return;
         };
-        let area = self.clips.last().copied().unwrap_or(self.full());
+        let Some(area) = self.clip_area() else {
+            return;
+        };
         if dest.intersect(&area).is_none() {
             return;
         }
@@ -1305,10 +1355,13 @@ impl Raster {
         let (uw, vh) = (ux.hypot(uy), vx.hypot(vy));
         let det = ux * vy - uy * vx;
         if det <= 0. || (ux * vx + uy * vy).abs() > 1e-3 * uw * vh {
+            let Some(pixmap) = image.pixmap() else {
+                return;
+            };
             let quality = sk::FilterQuality::Bilinear;
             self.record(
                 Op::Image {
-                    pixmap: image.pixmap(),
+                    pixmap,
                     quality,
                     transform: t,
                 },
@@ -1421,7 +1474,13 @@ impl Window {
             c.bottom_right.0,
             c.bottom_left.0,
         ];
-        let width = quad.border_widths.top.0;
+        let width = quad
+            .border_widths
+            .top
+            .0
+            .max(quad.border_widths.right.0)
+            .max(quad.border_widths.bottom.0)
+            .max(quad.border_widths.left.0);
         let border = (width > 0. && quad.border_color.a > 0.).then_some((width, quad.border_color));
         let dashed = border.is_some() && quad.border_style == BorderStyle::Dashed;
         if quad.gradient.is_none()
@@ -1539,9 +1598,10 @@ impl Window {
 
 thread_local! {
     static CANVAS_RECTS: RefCell<HashMap<String, [f32; 4]>> = RefCell::new(HashMap::new());
-    static CANVAS_RUNS: RefCell<HashMap<String, Vec<RunSlot>>> = RefCell::new(HashMap::new());
+    static CANVAS_RUNS: RefCell<HashMap<String, (u64, Vec<RunSlot>)>> = RefCell::new(HashMap::new());
     static CANVAS_SITES: RefCell<HashMap<(&'static str, u32, u32), usize>> = RefCell::new(HashMap::new());
     static FRAME_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+    static CANVAS_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 /// Starts a frame's canvases: call sites number their canvases afresh, and
 /// paint at `scale` device pixels per point.
@@ -1553,6 +1613,15 @@ pub fn forget_canvas_runs() {
 }
 pub fn begin_frame(scale: f32) {
     CANVAS_SITES.with(|s| s.borrow_mut().clear());
+    let canvas_frame = CANVAS_FRAME.with(|f| {
+        let next = f.get() + 1;
+        f.set(next);
+        next
+    });
+    CANVAS_RUNS.with(|runs| {
+        runs.borrow_mut()
+            .retain(|_, (last_used, _)| last_used.saturating_add(2) >= canvas_frame);
+    });
     SVG_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let frame = cache.frame;
@@ -1667,7 +1736,7 @@ fn paint_canvas(
     window: &mut Window,
     paint: impl FnOnce(Bounds<Pixels>, &mut Window),
 ) -> Option<rune::El> {
-    if w < 1. || h < 1. {
+    if !(w >= 1. && h >= 1. && w.is_finite() && h.is_finite()) {
         return None;
     }
     let scale = FRAME_SCALE.with(|s| s.get()).max(0.5);
@@ -1683,7 +1752,7 @@ fn paint_canvas(
             runs.borrow()
                 .get(key)
                 .into_iter()
-                .flatten()
+                .flat_map(|(_, slots)| slots.iter())
                 .filter_map(|slot| match slot.content {
                     RunContent::Fingerprint(f) => Some(f),
                     RunContent::Pixels(_) => None,
@@ -1707,9 +1776,25 @@ fn display_list(key: &str, items: Vec<Item>) -> rune::El {
     let mut children = Vec::with_capacity(items.len());
     let mut images: HashMap<u64, u32> = HashMap::new();
     let (mut quads, mut runs, mut shapes) = (0usize, 0usize, 0usize);
+    let reserved: std::collections::HashSet<(u32, u32, u64)> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Run {
+                width,
+                height,
+                rgba: None,
+                fingerprint: Some(f),
+                ..
+            } => Some((*width, *height, *f)),
+            _ => None,
+        })
+        .collect();
+    let frame = CANVAS_FRAME.with(|f| f.get());
     CANVAS_RUNS.with(|slots| {
         let mut slots = slots.borrow_mut();
-        let slots = slots.entry(key.to_owned()).or_default();
+        let entry = slots.entry(key.to_owned()).or_insert_with(|| (frame, Vec::new()));
+        entry.0 = frame;
+        let slots = &mut entry.1;
         let mut previous: Vec<Option<RunSlot>> =
             std::mem::take(slots).into_iter().map(Some).collect();
         let mut kept_slots = Vec::with_capacity(previous.len());
@@ -1800,8 +1885,16 @@ fn display_list(key: &str, items: Vec<Item>) -> rune::El {
                     let slot = match (kept, rgba) {
                         (Some(i), _) => previous[i].take().expect("kept run slot"),
                         (None, Some(rgba)) => {
+                            let is_reserved = |slot: &RunSlot| {
+                                matches!(
+                                    slot.content,
+                                    RunContent::Fingerprint(f)
+                                        if reserved.contains(&(slot.size.0, slot.size.1, f))
+                                )
+                            };
                             let mut slot = previous
                                 .get_mut(runs)
+                                .filter(|slot| slot.as_ref().is_some_and(|s| !is_reserved(s)))
                                 .and_then(Option::take)
                                 .unwrap_or_else(|| RunSlot {
                                     pixels: rune::Pixels::new(),
@@ -2031,6 +2124,45 @@ mod tests {
         // A different colour paints again.
         let changed = runs(0x993366, &[fingerprint]);
         assert!(changed[0].0 && changed[0].1 != Some(fingerprint));
+        // Inserting a new run before an unchanged fingerprinted run must not steal
+        // the reserved slot from the reused run.
+        let key = "test-slot-order-shift";
+        let _ = display_list(
+            key,
+            vec![Item::Run {
+                rect: [0., 0., 2., 2.],
+                width: 2,
+                height: 2,
+                rgba: Some(vec![0xff; 16]),
+                fingerprint: Some(42),
+            }],
+        );
+        let _ = display_list(
+            key,
+            vec![
+                Item::Run {
+                    rect: [0., 0., 2., 2.],
+                    width: 2,
+                    height: 2,
+                    rgba: Some(vec![0x11; 16]),
+                    fingerprint: Some(99),
+                },
+                Item::Run {
+                    rect: [2., 0., 2., 2.],
+                    width: 2,
+                    height: 2,
+                    rgba: None,
+                    fingerprint: Some(42),
+                },
+            ],
+        );
+        CANVAS_RUNS.with(|runs| {
+            let slots = &runs.borrow()[key].1;
+            assert_eq!(slots.len(), 2);
+            assert!(slots[0].content == RunContent::Fingerprint(99));
+            assert!(slots[1].content == RunContent::Fingerprint(42));
+        });
+        forget_canvas_runs();
     }
 
     #[test]

@@ -237,17 +237,24 @@ impl Scratch {
     /// crossing passes suffice.
     /// One cursive stroke can supply all crossings; object count is irrelevant.
     pub fn targets(&self, objects: &[&Object]) -> Vec<Id> {
+        let scratch_bounds = self.bounds.expand(3.);
         let paths = objects
             .iter()
-            .filter_map(|object| ink_path(object).map(|path| (*object, path)))
+            .filter_map(|object| {
+                let bounds = object.bounds();
+                if !scratch_bounds.intersects(bounds) {
+                    return None;
+                }
+                ink_path(object).map(|path| (*object, bounds, path))
+            })
             .collect::<Vec<_>>();
         let crossings = self
             .passes
             .iter()
             .filter(|pass| {
-                paths.iter().any(|(object, path)| {
+                paths.iter().any(|(object, bounds, path)| {
                     !matches!(object, Object::Stroke(s) if s.style.tool == InkTool::Highlighter)
-                        && pass.bounds.intersects(object.bounds())
+                        && pass.bounds.intersects(*bounds)
                         && crosses(path, &pass.segments)
                 })
             })
@@ -258,8 +265,8 @@ impl Scratch {
         }
         paths
             .into_iter()
-            .filter(|(_, path)| self.erases_path(path))
-            .map(|(object, _)| object.id())
+            .filter(|(_, _, path)| self.erases_path(path))
+            .map(|(object, _, _)| object.id())
             .collect()
     }
 

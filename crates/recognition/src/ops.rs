@@ -284,7 +284,7 @@ fn dot_f32_f32_scalar(x: &[f32], w: &[f32]) -> f32 {
 }
 
 #[inline(always)]
-fn dot_f32_f32(x: &[f32], w: &[f32], use_avx2: bool) -> f32 {
+pub(crate) fn dot_f32_f32(x: &[f32], w: &[f32], use_avx2: bool) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
         return unsafe { dot_f32_f32_avx2(x, w) };
@@ -293,8 +293,44 @@ fn dot_f32_f32(x: &[f32], w: &[f32], use_avx2: bool) -> f32 {
     dot_f32_f32_scalar(x, w)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(dst: &mut [f32], weight: f32, src: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let wv = _mm256_set1_ps(weight);
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        unsafe {
+            let d0 = _mm256_loadu_ps(dp.add(i));
+            let s0 = _mm256_loadu_ps(sp.add(i));
+            _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(wv, s0, d0));
+        }
+        i += 8;
+    }
+    while i < n {
+        dst[i] += weight * src[i];
+        i += 1;
+    }
+}
+
 #[inline(always)]
-fn has_avx2_fma() -> bool {
+pub(crate) fn axpy_f32(dst: &mut [f32], weight: f32, src: &[f32], use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        unsafe { axpy_f32_avx2(dst, weight, src) };
+        return;
+    }
+    let _ = use_avx2;
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += weight * s;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn has_avx2_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
@@ -324,7 +360,8 @@ pub fn linear(
         } => {
             if t == 1 {
                 let x0 = &x[..in_dim];
-                if out_dim >= 256 {
+                // Only pay Rayon barrier overhead on large projections (e.g. FFN/LM head).
+                if out_dim.saturating_mul(in_dim) >= 262_144 {
                     out[..out_dim].par_chunks_mut(64).enumerate().for_each(|(ci, chunk)| {
                         let base = ci * 64;
                         for (j, slot) in chunk.iter_mut().enumerate() {
@@ -359,7 +396,7 @@ pub fn linear(
                             }
                             return;
                         }
-                        if rows == 4 || rows == 8 {
+                        if !avx2 && (rows == 4 || rows == 8) {
                             for sub in 0..(rows / 4) {
                                 let st = t0 + sub * 4;
                                 let ob = &mut out_block[sub * 4 * out_dim..(sub + 1) * 4 * out_dim];
@@ -465,15 +502,16 @@ pub fn depthwise_conv1d(x: &[f32], t: usize, d: usize, weight: &[f32], bias: &[f
     let pad = (k / 2) as isize;
     for ti in 0..t {
         let or = &mut out[ti * d..(ti + 1) * d];
-        or.copy_from_slice(bias);
-        for ki in 0..k {
-            let src = ti as isize + ki as isize - pad;
-            if src >= 0 && (src as usize) < t {
-                let xr = &x[src as usize * d..(src as usize + 1) * d];
-                for c in 0..d {
-                    or[c] += xr[c] * weight[c * k + ki];
-                }
+        let k_start = (pad - ti as isize).max(0) as usize;
+        let k_end = ((t as isize + pad - ti as isize).min(k as isize)).max(0) as usize;
+        for c in 0..d {
+            let mut acc = bias[c];
+            let w_c = &weight[c * k..(c + 1) * k];
+            for ki in k_start..k_end {
+                let src = (ti as isize + ki as isize - pad) as usize;
+                acc += x[src * d + c] * w_c[ki];
             }
+            or[c] = acc;
         }
     }
 }
@@ -602,6 +640,7 @@ pub fn conformer_block(
     }
 
     let mut attn_out = vec![0.0_f32; t * d];
+    let avx2 = has_avx2_fma();
     let head_outs: Vec<Vec<f32>> = (0..nhead)
         .into_par_iter()
         .map(|h| {
@@ -614,20 +653,14 @@ pub fn conformer_block(
                 let qi = &qh[i * hd..(i + 1) * hd];
                 for j in 0..t {
                     let kj = &kh[j * hd..(j + 1) * hd];
-                    let mut s = 0.0_f32;
-                    for k in 0..hd {
-                        s += qi[k] * kj[k];
-                    }
-                    scores[j] = s * scale;
+                    scores[j] = dot_f32_f32(qi, kj, avx2) * scale;
                 }
                 softmax_inplace(&mut scores);
                 let oi = &mut out_h[i * hd..(i + 1) * hd];
                 for j in 0..t {
                     let wj = scores[j];
                     let vj = &vh[j * hd..(j + 1) * hd];
-                    for k in 0..hd {
-                        oi[k] += wj * vj[k];
-                    }
+                    axpy_f32(oi, wj, vj, avx2);
                 }
             }
             out_h

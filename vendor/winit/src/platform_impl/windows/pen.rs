@@ -109,6 +109,10 @@ pub(crate) fn handle(
             }
         }
     }
+    let mut origin = POINT { x: 0, y: 0 };
+    if unsafe { ScreenToClient(window, &mut origin) } == 0 {
+        return true;
+    }
     let last = samples.len() - 1;
     for (index, sample) in samples.into_iter().enumerate() {
         let info = &sample.pointerInfo;
@@ -116,7 +120,7 @@ pub(crate) fn handle(
             finish(window, pointer_id, TabletPhase::Cancel, send);
             break;
         }
-        let Some(position) = client_position(api, window, info) else { continue };
+        let position = client_position(api, origin, info);
         let (was_down, stale) = PENS.with(|p| {
             let pens = p.borrow();
             let pen = pens.get(&key);
@@ -201,6 +205,10 @@ fn finish(window: HWND, pointer_id: u32, phase: TabletPhase, send: &mut dyn FnMu
     if pen.down && phase == TabletPhase::Leave {
         report(TabletPhase::Up);
         emulate(window, TabletPhase::Up, pen.position, send);
+    } else if pen.down && phase == TabletPhase::Cancel {
+        // Release the emulated left button so UI controls never stay stuck pressed
+        // when a pen stroke is cancelled (e.g. WM_POINTERCAPTURECHANGED).
+        emulate(window, TabletPhase::Up, pen.position, send);
     }
     report(phase);
     emulate(window, phase, pen.position, send);
@@ -232,7 +240,7 @@ fn emulate(
 }
 
 /// The sample's position in physical client pixels, at the digitizer's sub-pixel precision.
-fn client_position(api: &Api, window: HWND, info: &POINTER_INFO) -> Option<PhysicalPosition<f64>> {
+fn client_position(api: &Api, origin: POINT, info: &POINTER_INFO) -> PhysicalPosition<f64> {
     let mut device: RECT = unsafe { mem::zeroed() };
     let mut display: RECT = unsafe { mem::zeroed() };
     let (x, y) = if unsafe { (api.device_rects)(info.sourceDevice, &mut device, &mut display) } != 0
@@ -248,9 +256,5 @@ fn client_position(api: &Api, window: HWND, info: &POINTER_INFO) -> Option<Physi
     } else {
         (info.ptPixelLocation.x as f64, info.ptPixelLocation.y as f64)
     };
-    let mut origin = POINT { x: 0, y: 0 };
-    if unsafe { ScreenToClient(window, &mut origin) } == 0 {
-        return None;
-    }
-    Some(PhysicalPosition::new(x + origin.x as f64, y + origin.y as f64))
+    PhysicalPosition::new(x + origin.x as f64, y + origin.y as f64)
 }

@@ -12,6 +12,9 @@
   <launchable type="desktop-id">io.github.folio.Notes.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="0.3.0" date="2026-12-06">
+      <description><p>Comprehensive Linux and Windows bug-fixing and performance release: up to 4× faster bulk edits and undo, virtualized Pages sidebar and Font picker, fixed UI-scale double-scaling, Math panel LaTeX editing panic, Windows updater self-lock and font fallback, SQLite cross-page undo and search re-indexing, tablet cancellation and timestamp wrap fixes, and hardened offline recognition and Auto Math parsing.</p></description>
+    </release>
     <release version="0.2.9" date="2026-11-29">
       <description><p>Unify trackpad zoom across Linux and Windows without canvas rotation, fix scrollwheel and pinch zoom anchoring to match GPUI, improve Auto Math reliability for closely spaced equations and handwritten digits, strengthen cursive handwriting recognition, and fix long-title overflow and Ctrl+N in the Open a document picker.</p></description>
     </release>
