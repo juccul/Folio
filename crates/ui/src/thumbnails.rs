@@ -24,7 +24,9 @@ struct ThumbnailKey {
     properties: folio_document::PageProperties,
     theme: super::theme::CanvasTheme,
     dark: bool,
-    pdf_ready: bool,
+    /// How much of a PDF page's raster exists: 0 none, 1 the fast-scroll
+    /// preview, 2 the full preview (always 2 for pages without a PDF).
+    pdf_ready: u8,
     /// Raster size in device pixels, so covers are drawn at the size shown
     /// instead of being downsampled until thin ink fades.
     edge: u32,
@@ -191,7 +193,16 @@ fn thumbnail_edge(properties: &folio_document::PageProperties, max_height: f32, 
     }
 }
 
-fn thumbnail_frame(width: f32, max_height: f32, aspect: f32, corner: f32, paper: u32) -> Div {
+/// The frame paints `paper` only while it has no image: the raster carries its
+/// own paper, and a paper fill under its rounded corners bled through their
+/// anti-aliased edge as a light rim around dark pages.
+fn thumbnail_frame(
+    width: f32,
+    max_height: f32,
+    aspect: f32,
+    corner: f32,
+    paper: Option<u32>,
+) -> Div {
     let height = (width / aspect.max(0.01)).min(max_height);
     div()
         // A thumbnail's image and its final size arrive at once; animated,
@@ -203,7 +214,7 @@ fn thumbnail_frame(width: f32, max_height: f32, aspect: f32, corner: f32, paper:
         .h(px(height))
         .overflow_hidden()
         .relative()
-        .bg(rgb(paper))
+        .when_some(paper, |frame, paper| frame.bg(rgb(paper)))
         .flex()
         .items_center()
         .justify_center()
@@ -280,14 +291,10 @@ impl NotesView {
         }
         let theme = Theme::new(&self.controller.settings);
         let palette = theme.canvas_for_page(&cover.key.properties);
-        let pdf_ready = cover.key.pdf_ready
-            || cover
-                .key
-                .properties
-                .pdf
-                .as_ref()
-                .and_then(|p| p.preview_asset.as_ref())
-                .is_none_or(|a| self.controller.assets.join(a).is_file());
+        let pdf_ready = cover
+            .key
+            .pdf_ready
+            .max(pdf_level(&self.controller, &cover.key.properties));
         let edge = thumbnail_edge(&cover.key.properties, max_height, window.scale_factor());
         if cover.key.theme != palette
             || cover.key.dark != theme.dark
@@ -310,7 +317,7 @@ impl NotesView {
         entry.touched = touched;
         let aspect = entry.aspect;
         let corner = (theme.radius - 1.).max(0.);
-        let frame = thumbnail_frame(width, max_height, aspect, corner, palette.paper);
+        let frame = thumbnail_frame(width, max_height, aspect, corner, None);
         Some((
             attach_thumbnail_image(frame, image, corner, bright_raster),
             page_count,
@@ -347,12 +354,9 @@ impl NotesView {
                     .objects
                     .values()
                     .any(|o| matches!(o.as_ref(), folio_document::Object::Image(_))));
-        let pdf_ready = page
-            .properties
-            .pdf
-            .as_ref()
-            .and_then(|p| p.preview_asset.as_ref())
-            .is_none_or(|a| self.controller.assets.join(a).is_file());
+        let pdf_ready = pdf_level(&self.controller, &page.properties);
+        // Pages the canvas has not reached yet still get a quick raster.
+        let scroll_request = (pdf_ready == 0).then(|| page.properties.pdf.clone()).flatten();
         let edge = thumbnail_edge(&page.properties, max_height, window.scale_factor());
         let key = ThumbnailKey {
             revision: page.revision,
@@ -384,6 +388,13 @@ impl NotesView {
             let assets = self.controller.assets.clone();
             let task = cx.background_executor().spawn(async move {
                 let mut page = Arc::unwrap_or_clone(source);
+                // While fast scrolling only the scroll preview exists; draw the
+                // thumbnail from it and redraw once the full preview lands.
+                if pdf_ready == 1
+                    && let Some(pdf) = page.properties.pdf.as_mut()
+                {
+                    pdf.preview_asset = Controller::pdf_scroll_preview_asset(pdf);
+                }
                 export_options::apply(&mut page, theme, export_options::Appearance::Visible);
                 let palette = theme.canvas_for_page(&page.properties);
                 for object in page.objects.values_mut() {
@@ -447,6 +458,9 @@ impl NotesView {
             })
             .detach();
         }
+        if let Some(pdf) = scroll_request {
+            self.controller.request_pdf_scroll_preview(pdf);
+        }
         let entry = self.thumbnails.entries.get_mut(&id);
         let (image, error, aspect) = if let Some(entry) = entry {
             entry.touched = touched;
@@ -455,7 +469,8 @@ impl NotesView {
             (None, None, default_aspect)
         };
         let corner = (theme.radius - 1.).max(0.);
-        let frame = thumbnail_frame(width, max_height, aspect, corner, palette.paper);
+        let paper = image.is_none().then_some(palette.paper);
+        let frame = thumbnail_frame(width, max_height, aspect, corner, paper);
         if let Some(image) = image {
             attach_thumbnail_image(frame, image, corner, bright_raster)
         } else {
@@ -474,6 +489,20 @@ impl NotesView {
     }
 }
 
+fn pdf_level(controller: &Controller, properties: &folio_document::PageProperties) -> u8 {
+    let Some(pdf) = &properties.pdf else {
+        return 2;
+    };
+    let exists = |asset: &String| controller.assets.join(asset).is_file();
+    if pdf.preview_asset.as_ref().is_none_or(exists) {
+        2
+    } else if Controller::pdf_scroll_preview_asset(pdf).is_some_and(|a| exists(&a)) {
+        1
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,7 +513,7 @@ mod tests {
             properties: page.properties.clone(),
             theme: Theme::new(&folio_app::Settings::default()).canvas,
             dark: false,
-            pdf_ready: true,
+            pdf_ready: 2,
             edge: 384,
         }
     }
@@ -509,7 +538,7 @@ mod tests {
             |k: &mut ThumbnailKey| k.properties.width += 10.,
             |k: &mut ThumbnailKey| k.theme.paper ^= 0xffffff,
             |k: &mut ThumbnailKey| k.dark = true,
-            |k: &mut ThumbnailKey| k.pdf_ready = false,
+            |k: &mut ThumbnailKey| k.pdf_ready = 0,
         ] {
             let mut changed = original.clone();
             change(&mut changed);

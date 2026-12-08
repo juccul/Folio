@@ -288,8 +288,10 @@ fn overlay_transition(key: &str, style: Style) -> rune::Transition {
             .combined(fade)
             .allow_small_scale()
             .springs(SpringPair::new(POP, SETTLE)),
-        Style::SlideLeft => Transition::offset(-28., 0.)
-            .combined(fade)
+        // The page sidebar is glass. Rune fades a backdrop blur with its
+        // element, so a fading slide showed the page sharp through it until
+        // the fade ended; it slides in from the window edge solid instead.
+        Style::SlideLeft => Transition::move_edge(rune::Edge::Leading)
             .springs(SpringPair::new(SETTLE, SETTLE)),
         Style::SlideRight => Transition::offset(28., 0.)
             .combined(fade)

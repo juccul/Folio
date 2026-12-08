@@ -457,6 +457,43 @@ pub(super) fn shape_path(points: &[DocPoint], width: f32) -> Option<Path<Pixels>
     let mut scratch = folio_ink::OutlineScratch::default();
     ink_path_from_points(&centerline, &mut scratch)
 }
+/// A dashed outline through `points` (window points) as GPU line segments,
+/// 5 on and 4 off as `line_path`'s dashes, continuing round corners. A
+/// dashed path is rasterized on the CPU over its whole bounds, so a large
+/// selection box cost a frame-sized raster on every scrolled frame.
+fn paint_dashed(window: &mut Window, points: &[DocPoint], width: f32, color: Rgba) {
+    const ON: f32 = 5.;
+    const PERIOD: f32 = 9.;
+    // Round caps reach half the width past each end; keep the dash 5 long.
+    let cap = (width * 0.5).min(ON * 0.5 - 0.25);
+    let mut lines = Vec::new();
+    let mut walked = 0f32;
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let length = dx.hypot(dy);
+        if length <= f32::EPSILON {
+            continue;
+        }
+        let at = |d: f32| [a.x + dx * d / length, a.y + dy * d / length];
+        // Dashes that start in this segment, from where the pattern stands.
+        let mut start = -(walked % PERIOD);
+        while start < length {
+            let (from, to) = (start.max(0.), (start + ON).min(length));
+            if to - from > 2. * cap {
+                lines.push((vec![at(from + cap), at(to - cap)], width));
+            } else if to > from {
+                let mid = (from + to) * 0.5;
+                lines.push((vec![at(mid), at(mid)], width));
+            }
+            start += PERIOD;
+        }
+        walked += length;
+    }
+    if !lines.is_empty() {
+        window.paint_polylines(lines, color);
+    }
+}
 fn line_path(points: &[DocPoint], width: f32, dashed: bool) -> Option<Path<Pixels>> {
     let first = points.first()?;
     let mut b = PathBuilder::stroke(px(width));
@@ -1510,18 +1547,32 @@ impl Painter {
             for (index, r) in controller.search_highlights.iter().enumerate() {
                 let current = index == controller.search_focus;
                 let points = rect_points(r.expand(2.)).map(|p| world.apply(p));
-                if let Some(path) = fill_path(&points) {
-                    window.paint_path(
-                        path,
-                        if current {
-                            alpha(0xff9632, 0.34)
-                        } else {
-                            alpha(0xe7c25d, 0.18)
-                        },
+                let fill = if current {
+                    alpha(0xff9632, 0.34)
+                } else {
+                    alpha(0xe7c25d, 0.18)
+                };
+                let edge = rgb(if current { 0xe8740c } else { 0xb79134 });
+                // GPU quads and lines while the page is upright: as paths they were
+                // rasterized over the whole match on every frame the page moved.
+                if let Some(r) = axis_aligned_bounds(r.expand(2.), world) {
+                    let bounds = Bounds::new(
+                        point(px(r.min.x), px(r.min.y)),
+                        size(px(r.max.x - r.min.x), px(r.max.y - r.min.y)),
                     );
+                    if current {
+                        window.paint_quad(quad(bounds, px(0.), fill, px(2.), edge, Default::default()));
+                    } else {
+                        window.paint_quad(quad(bounds, px(0.), fill, px(0.), edge, Default::default()));
+                        paint_dashed(window, &points, 1.5, edge);
+                    }
+                    continue;
+                }
+                if let Some(path) = fill_path(&points) {
+                    window.paint_path(path, fill);
                 }
                 if let Some(path) = line_path(&points, if current { 2. } else { 1.5 }, !current) {
-                    window.paint_path(path, rgb(if current { 0xe8740c } else { 0xb79134 }));
+                    window.paint_path(path, edge);
                 }
             }
             if let Some(active) = &controller.interaction {
@@ -1634,9 +1685,7 @@ impl Painter {
             {
                 let transform = world.compose(preview_move);
                 let (points, rotation) = selection_overlay(rect, viewport.zoom, transform);
-                if let Some(path) = line_path(&points, 1.5, true) {
-                    window.paint_path(path, rgb(theme.selection()));
-                }
+                paint_dashed(window, &points, 1.5, rgb(theme.selection()));
                 // Images also get side handles that stretch one axis.
                 let sides = controller
                     .selection_has_image()

@@ -473,6 +473,9 @@ pub struct NotesView {
     font_menu: Option<font_picker::FontMenu>,
     font_appear: f32,
     pages_followed: Option<(Id, usize)>,
+    /// Whether the page sidebar was built last frame / this frame. A
+    /// sidebar shown afresh starts at the top and centres the current page.
+    pages_shown: (bool, bool),
     canvas_menu: Option<canvas_menu::CanvasMenu>,
     tool_wheel: Option<tool_wheel::ToolWheel>,
     /// W is held down; its key repeats must not toggle the wheel.
@@ -521,6 +524,10 @@ pub struct ScrollHandle {
     pub key: String,
     pub request: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     pub pending_offset: std::rc::Rc<std::cell::Cell<Option<[f32; 2]>>>,
+    /// A row to centre, and whether to glide there.
+    pub center: std::rc::Rc<std::cell::Cell<Option<(usize, bool)>>>,
+    /// Rows in the list, for `center_item`.
+    pub rows: usize,
     pub position: std::rc::Rc<std::cell::Cell<Option<rune::ScrollPos>>>,
     /// A thumb's offset along the viewport, kept current while it scrolls.
     pub thumb: rune::Live<[f32; 2]>,
@@ -531,6 +538,8 @@ impl Default for ScrollHandle {
             key: String::new(),
             request: Default::default(),
             pending_offset: Default::default(),
+            center: Default::default(),
+            rows: 0,
             position: Default::default(),
             thumb: rune::Live::new([0., 0.]),
         }
@@ -563,6 +572,14 @@ impl ScrollHandle {
     pub fn scroll_to_item_strict(&self, index: usize, _: ScrollStrategy) {
         compat::hint_virtual_scroll(&self.key, index);
         self.request.set(Some(index));
+    }
+    /// Centres row `index` of the `rows` (see `rows`), gliding there when `glide`.
+    pub fn center_item(&self, index: usize, glide: bool) {
+        compat::hint_virtual_scroll(&self.key, index);
+        self.center.set(Some((index, glide)));
+    }
+    pub fn take_center(&self) -> Option<(usize, bool)> {
+        self.center.take()
     }
     pub fn offset(&self) -> Point<Pixels> {
         self.position.get().map_or_else(Point::default, |p| {
@@ -711,6 +728,7 @@ impl NotesView {
             font_menu: None,
             font_appear: 1.,
             pages_followed: None,
+            pages_shown: (false, false),
             tool_wheel: None,
             wheel_key_held: false,
             canvas_menu: None,

@@ -583,22 +583,16 @@ pub fn take_images_ready() -> bool {
     IMAGES_READY.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
-const MAX_FILE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-
+/// Bounds the decoded file-image cache by entry count. The canvas painter
+/// forgets PDF previews that leave the view, so the cache only holds what is
+/// on screen plus near neighbours; a byte cap would evict visible pages (one
+/// full-resolution preview alone is about 17 MiB) and make them flicker.
 fn evict_file_image_cache(
     cache: &mut HashMap<std::path::PathBuf, FileImageState>,
     keep_path: Option<&std::path::Path>,
+    max_len: usize,
 ) {
-    let image_bytes = |state: &FileImageState| -> usize {
-        match state {
-            FileImageState::Ready(_, Some(img)) => {
-                (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4)
-            }
-            _ => 0,
-        }
-    };
-    let mut total_bytes: usize = cache.values().map(image_bytes).sum();
-    while cache.len() >= 96 || total_bytes > MAX_FILE_IMAGE_BYTES {
+    while cache.len() > max_len {
         let Some(oldest) = cache
             .iter()
             .filter_map(|(key, state)| match state {
@@ -614,9 +608,7 @@ fn evict_file_image_cache(
         else {
             break;
         };
-        if let Some(removed) = cache.remove(&oldest) {
-            total_bytes = total_bytes.saturating_sub(image_bytes(&removed));
-        }
+        cache.remove(&oldest);
     }
 }
 
@@ -660,7 +652,7 @@ fn file_image_decoder() -> &'static FileImageDecoder {
                         if matches!(c.get(&path), Some(FileImageState::Pending(g)) if *g == generation)
                         {
                             c.insert(path.clone(), FileImageState::Ready(generation, decoded));
-                            evict_file_image_cache(&mut c, Some(path.as_path()));
+                            evict_file_image_cache(&mut c, Some(path.as_path()), 96);
                             true
                         } else {
                             false
@@ -701,7 +693,8 @@ impl ImageSource {
                         }
                     };
                 }
-                evict_file_image_cache(&mut cache, None);
+                // Room for the entry inserted below.
+                evict_file_image_cache(&mut cache, None, 95);
                 let generation = decoder
                     .next_gen
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1313,6 +1306,42 @@ impl Raster {
                 && dest.right() <= clip.right()
                 && dest.bottom() <= clip.bottom();
             if !inside {
+                // A square bordered box crossing the clip (a search match scrolling
+                // out of view) stays on the GPU as its clipped fill and edges; it
+                // fell back to a CPU raster of its whole visible area every frame.
+                if radii == [0.; 4]
+                    && let Some((width, edge)) = border
+                {
+                    let Some(visible) = dest.intersect(&clip) else {
+                        return true;
+                    };
+                    self.flush();
+                    let s = self.scale;
+                    let (bx, by) = (width * t.sx.abs(), width * t.sy.abs());
+                    let (l, tp, r, b) = (dest.left(), dest.top(), dest.right(), dest.bottom());
+                    let mut parts = vec![(visible, color)];
+                    for (x0, y0, x1, y1) in [
+                        (l, tp, r, tp + by),
+                        (l, b - by, r, b),
+                        (l, tp + by, l + bx, b - by),
+                        (r - bx, tp + by, r, b - by),
+                    ] {
+                        if let Some(part) = sk::Rect::from_ltrb(x0, y0, x1, y1).and_then(|e| e.intersect(&clip)) {
+                            parts.push((part, edge));
+                        }
+                    }
+                    for (part, c) in parts {
+                        if c.a > 0. {
+                            self.items.push(Item::Quad {
+                                rect: [part.left() / s, part.top() / s, part.width() / s, part.height() / s],
+                                color: c.color(),
+                                radii: [0.; 4],
+                                border: None,
+                            });
+                        }
+                    }
+                    return true;
+                }
                 if radii != [0.; 4] || border.is_some() {
                     return dest.intersect(&clip).is_none();
                 }

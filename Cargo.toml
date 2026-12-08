@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["apps/desktop", "crates/*"]
-exclude = ["vendor/winit", "vendor/rune-image"]
+exclude = ["vendor/winit", "vendor/rune-image", "vendor/rune"]
 
 [workspace.package]
 version = "0.3.0"
@@ -32,6 +32,7 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "dd672fc825
 # Rune's image placement, with a sub-point frame no longer panicking (see
 # vendor/README.md).
 [patch."https://github.com/anomalyco/rune"]
+rune = { path = "vendor/rune" }
 rune-image = { path = "vendor/rune-image" }
 
 [profile.dev]

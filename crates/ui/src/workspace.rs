@@ -1923,13 +1923,15 @@ impl NotesView {
             let bounds = self.tab_bounds.clone();
             let content = div()
                 .flex()
+                .flex_1()
                 .items_center()
                 .gap_2()
                 .min_w_0()
                 .child(icon(Icon::Book, theme.muted))
                 .child(
                     div()
-                        .max_w(px(190.))
+                        .flex_1()
+                        .min_w_0()
                         .truncate()
                         .text_sm()
                         .child(n.title.clone()),
@@ -1952,6 +1954,8 @@ impl NotesView {
                 .id(SharedString::from(format!("tab-surface-{id}")))
                 .relative()
                 .left(px(offset))
+                // Every tab is one width; long titles truncate.
+                .w(rems(14.))
                 .h(rems(1.75))
                 .rounded(rems(theme.radius / 16.))
                 .hover(move |s| s.bg(theme.tint(1.)))
@@ -2045,6 +2049,8 @@ impl NotesView {
                         }
                     }))
                     .h(rems(1.75))
+                    .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .pl_2()
                     .pr_1()
@@ -2609,11 +2615,24 @@ impl NotesView {
         let row_height = tallest + 58.;
         // Keep the current page in view as it changes, from the canvas or
         // the keyboard, without fighting the user's own scrolling.
+        // Steps of a few pages glide the list along; it used to jump just
+        // far enough on each page, stepping row by row as the canvas
+        // scrolled. Longer jumps (another document, a far page) land at
+        // once rather than glide past unbuilt rows.
         let follow = (self.controller.active, current);
+        if !self.pages_shown.0 {
+            // Shown afresh (opened, or back from the library): its list
+            // starts at the top, so centre the current page again.
+            self.pages_followed = None;
+            self.pages_scroll.position.set(None);
+        }
+        self.pages_shown.1 = true;
         if self.pages_followed != Some(follow) {
+            let glide = self
+                .pages_followed
+                .is_some_and(|(doc, page)| doc == follow.0 && page.abs_diff(current) <= 3);
             self.pages_followed = Some(follow);
-            self.pages_scroll
-                .scroll_to_item(current, ScrollStrategy::Top);
+            self.pages_scroll.center_item(current, glide);
         }
         let rows = virtual_list(
             "page-list",
@@ -2796,7 +2815,10 @@ impl NotesView {
                 rows
             }),
         )
-        .track_scroll(self.pages_scroll.clone())
+        .track_scroll(ScrollHandle {
+            rows: total,
+            ..self.pages_scroll.clone()
+        })
         .flex_1()
         .min_h_0();
         div()
@@ -3003,7 +3025,9 @@ impl NotesView {
                     format!("{:.0}%", zoom * 100.),
                     // The zoom a glide is heading for, so each step rolls
                     // once; a pinch changes it every frame and just shows it.
-                    if self.pinching
+                    // Wide enough for "800%", so the buttons beside it stay
+                    // put as the digit count changes.
+                    div().min_w(px(40.)).flex().justify_center().child(if self.pinching
                         || self
                             .last_wheel_magnify
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
@@ -3013,7 +3037,8 @@ impl NotesView {
                         let target = self.canvas_ease.target.map_or(zoom, |t| t.zoom);
                         rolling_text("zoom-level", &format!("{:.0}%", target * 100.), target as f64)
                             .into_any_element()
-                    },
+                    })
+                    .into_any_element(),
                     false,
                     cx,
                     |this, _, _| this.fit_eased(),

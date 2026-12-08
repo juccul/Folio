@@ -1985,6 +1985,8 @@ pub enum Effect {
     ToggleMaximized,
     Close,
     ScrollIntoView(String),
+    /// Move the list keyed `.0` to `.1` points down at once.
+    ScrollToY(String, f32),
     ScrollTo(String, f32, f32),
     OpenUrl(String),
     Paste(Rc<dyn Fn(&mut NotesView, rune::ClipboardContent, &mut Window, &mut Context<NotesView>)>),
@@ -2239,6 +2241,7 @@ pub fn apply(effects: Vec<Effect>, tx: &mut Tx) {
             Effect::ToggleMaximized => tx.toggle_maximized(),
             Effect::Close => tx.close_window(),
             Effect::ScrollIntoView(key) => tx.scroll_into_view(key),
+            Effect::ScrollToY(key, y) => tx.scroll_to_y(key, y),
             Effect::ScrollTo(key, x, y) => tx.scroll_to(key, x, y),
             Effect::OpenUrl(url) => {
                 let _ = tx.open_url(&url);
@@ -2718,6 +2721,30 @@ impl Div {
                 bcx.cx
                     .effects
                     .push(Effect::ScrollIntoView(format!("{key}-row-{index}")));
+            }
+            // Centring targets an offset, not the row: any wheel input,
+            // even over another element, cancels Rune's reveals, so a list
+            // following the canvas while it scrolled jumped or stalled.
+            if let Some((index, glide)) = handle.take_center()
+                && !key.is_empty()
+            {
+                match handle.position.get() {
+                    Some(at) if handle.rows > 0 && at.viewport[1] > 0. => {
+                        let row = (at.max[1] + at.viewport[1]) / handle.rows as f32;
+                        let y = (index as f32 * row - (at.viewport[1] - row) / 2.)
+                            .clamp(0., at.max[1].max(0.));
+                        // Further than a viewport would glide past unbuilt
+                        // rows; land there instead.
+                        let near = (y - at.offset[1]).abs() <= at.viewport[1];
+                        bcx.cx.effects.push(if glide && near {
+                            Effect::ScrollTo(key.clone(), 0., y)
+                        } else {
+                            Effect::ScrollToY(key.clone(), y)
+                        });
+                    }
+                    // Not laid out yet: centre once it is.
+                    _ => handle.center.set(Some((index, false))),
+                }
             }
             AnyElement::Empty
         })))

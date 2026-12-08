@@ -64,6 +64,7 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         self.sync_window_title(window);
+        self.pages_shown = (self.pages_shown.1, false);
         static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
         FIRST_FRAME.call_once(|| super::startup_mark("first_frame"));
         if self.startup_pending > 0 && !self.library_open && !self.controller.loading_note() {
@@ -169,8 +170,15 @@ impl NotesView {
                 glass_blur: 0.,
                 ..theme
             }
-        } else {
+        } else if self.tour.is_some() {
             self.chrome_theme()
+        } else {
+            // A dialog's scrim dims the bars but blurs far less than they
+            // do, so the top bar keeps its blur under it. It paints first
+            // and takes one of Rune's four backdrop blurs, leaving the
+            // scrim and the dialog theirs; side and bottom bars give theirs
+            // up (`chrome_theme`).
+            theme
         };
         let mut top = div()
             .id("chrome-top")
@@ -1226,8 +1234,11 @@ impl NotesView {
         let preview_notice = self.preview_notice(cx);
         let mut workspace = div().relative().flex().flex_1().min_h_0().min_w_0();
         if self.pages_open {
-            // Slides in from the left edge without moving the page.
-            let panel = div().flex().h_full().child(self.pages_panel(cx));
+            // Slides in from the left edge without moving the page. The
+            // motion goes on the glass panel itself: a blur inside a fading
+            // wrapper sees only the wrapper's drawing, so it stayed clear
+            // until the slide ended and then snapped in.
+            let panel = self.pages_panel(cx);
             workspace = workspace.child(self.transitions.borrow_mut().overlay(
                 "pages",
                 alpha.pages,
