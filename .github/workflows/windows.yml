@@ -45,6 +45,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
           rustup default stable
           if ($LASTEXITCODE -ne 0) { throw 'Selecting the Rust toolchain failed.' }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-v1
       - name: Prepare offline tools
         run: |
           python scripts/package-windows.py --runtime-only --output artifacts/tools
@@ -103,7 +106,7 @@ jobs:
       - name: Install native libraries and offline math
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype-dev libclang-dev libssl-dev poppler-utils
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev poppler-utils
           python -m pip install -r scripts/math-solver-requirements.txt
           python scripts/setup-math-solver.py
           echo "FOLIO_MATH_CONFIG=$PWD/artifacts/math-solver/pack.json" >> "$GITHUB_ENV"
@@ -113,5 +116,8 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-v1
       - name: Test Rust workspace
         run: cargo test --locked --workspace -- --test-threads=2

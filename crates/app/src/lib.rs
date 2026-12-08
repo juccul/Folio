@@ -287,14 +287,29 @@ pub struct Controller {
 }
 impl Controller {
     pub fn open(data_dir: PathBuf) -> Result<Self, String> {
-        Self::open_inner(data_dir, false)
+        Self::open_inner(data_dir, false, false, None)
     }
     /// Restore the visible workspace without loading an editor hidden behind the
     /// library. Explicit startup actions can request an editor instead.
     pub fn open_for_ui(data_dir: PathBuf, editor_requested: bool) -> Result<Self, String> {
-        Self::open_inner(data_dir, !editor_requested)
+        Self::open_inner(data_dir, !editor_requested, false, None)
     }
-    fn open_inner(data_dir: PathBuf, defer_library: bool) -> Result<Self, String> {
+    /// Open for UI with explicit startup target (`--new-note`, `--open-note`,
+    /// or file imports) so launch never loads a discarded document.
+    pub fn open_for_ui_target(
+        data_dir: PathBuf,
+        editor_requested: bool,
+        skip_initial_load: bool,
+        target_note: Option<Id>,
+    ) -> Result<Self, String> {
+        Self::open_inner(data_dir, !editor_requested, skip_initial_load, target_note)
+    }
+    fn open_inner(
+        data_dir: PathBuf,
+        defer_library: bool,
+        skip_initial_load: bool,
+        target_note: Option<Id>,
+    ) -> Result<Self, String> {
         let lock = prepare_data_dir(&data_dir)?;
         let assets = data_dir.join("assets");
         std::fs::create_dir_all(&assets).map_err(|e| e.to_string())?;
@@ -303,17 +318,24 @@ impl Controller {
         let settings = load_settings(&store)?;
         let notes = store.list_notes().map_err(|e| e.to_string())?;
         let notebooks = store.notebooks().map_err(|e| e.to_string())?;
-        let preferred = settings
-            .reopen_documents
-            .then_some(settings.workspace.active_document)
-            .flatten();
+        let preferred = target_note.or_else(|| {
+            settings
+                .reopen_documents
+                .then_some(settings.workspace.active_document)
+                .flatten()
+        });
         let mut bootstrap_document = None;
-        let load_editor =
-            !defer_library || (settings.reopen_documents && !settings.workspace.library_open);
+        let load_editor = !skip_initial_load
+            && (!defer_library || (settings.reopen_documents && !settings.workspace.library_open));
         let (document, history) = if let Some(n) = notes
             .iter()
             .find(|n| Some(n.id) == preferred)
-            .or_else(|| notes.iter().find(|n| !n.trashed))
+            .or_else(|| {
+                target_note
+                    .is_none()
+                    .then(|| notes.iter().find(|n| !n.trashed))
+                    .flatten()
+            })
             .filter(|_| load_editor)
         {
             store
@@ -361,7 +383,7 @@ impl Controller {
             auto_math_generated_ids: HashSet::new(),
             auto_math_solved_rows: Vec::new(),
             auto_math_animations: Vec::new(),
-            recognition_service: recognition::Service::new(recognition::pack_path(&data_dir)),
+            recognition_service: recognition::Service::new(PathBuf::new()),
             recognition_generation: 0,
             recognition_pending: false,
             recognition_status: String::new(),
@@ -482,6 +504,26 @@ impl Controller {
                 None => delay,
             });
         };
+        if let Some(Interaction::Ink {
+            last_move,
+            fit_attempted,
+            suppress_tap: false,
+            ..
+        }) = &self.interaction
+        {
+            if !*fit_attempted {
+                let smart_pen =
+                    self.tool == Tool::Pen && self.style.tool != InkTool::Highlighter;
+                if (self.settings.hold_shapes && self.tool == Tool::Shape) || smart_pen {
+                    consider(
+                        interaction::INK_HOLD_DELAY.saturating_sub(last_move.elapsed()),
+                    );
+                }
+            }
+            if self.settings.autosave && !self.provisional_imports.contains(&self.active) {
+                consider(Duration::from_secs(1).saturating_sub(self.last_draft.elapsed()));
+            }
+        }
         if self.needs_memory_trim && self.busy == 0 && self.interaction.is_none() {
             consider(Duration::from_millis(250).saturating_sub(self.last_cache_trim.elapsed()));
         }
@@ -496,8 +538,7 @@ impl Controller {
         }
         next
     }
-    /// Work that benefits from frame-rate completion polling. Failed saves and
-    /// OCR awaiting a download choice can use the slower idle maintenance tick.
+    /// Work that benefits from completion tracking or live animation.
     pub fn needs_fast_poll(&self) -> bool {
         self.interaction.is_some()
             || self.has_background_work()
@@ -508,6 +549,12 @@ impl Controller {
             || !self.math_live_pending.is_empty()
             || !self.auto_math_animations.is_empty()
             || self.pending_note.is_some()
+    }
+    /// Work that actually requires 60 Hz frame ticks (live animations). All
+    /// background workers, saves, recognition, and math solves push wakeups
+    /// through `set_wakeup`, so the UI thread can sleep at 0 Hz while waiting.
+    pub fn needs_animation_frame(&self) -> bool {
+        !self.auto_math_animations.is_empty()
     }
     pub(crate) fn end_temporary_selection(&mut self) {
         if self.temporary_selection {
@@ -594,27 +641,21 @@ fn prepare_data_dir(data_dir: &std::path::Path) -> Result<folio_platform::DataDi
     }
     folio_platform::lock_data_dir(data_dir).map_err(|e| e.to_string())
 }
-/// Read saved preferences, migrating older profiles.
+/// Read saved preferences, migrating older profiles in a single parse pass.
 fn load_settings(store: &Store) -> Result<Settings, String> {
-    let mut preferences: Option<serde_json::Value> =
-        store.setting("preferences").map_err(|e| e.to_string())?;
-    // Profiles with neither a saved pen nor per-theme ink choices get the
-    // default per-theme ink tools.
-    if let Some(profile) = preferences.as_mut().and_then(|value| value.as_object_mut())
-        && !profile.contains_key("default_pen")
-        && !profile.contains_key("theme_default_ink_tools")
-    {
-        profile.insert(
-            "theme_default_ink_tools".into(),
-            serde_json::to_value(Settings::default().theme_default_ink_tools)
-                .map_err(|e| e.to_string())?,
-        );
-    }
-    let mut settings: Settings = preferences
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let raw = store.setting_raw("preferences").map_err(|e| e.to_string())?;
+    let mut settings: Settings = match raw {
+        Some(ref json) => {
+            let mut s: Settings = serde_json::from_str(json).map_err(|e| e.to_string())?;
+            // Profiles with neither a saved pen nor per-theme ink choices get
+            // the default per-theme ink tools.
+            if !json.contains("\"default_pen\"") && !json.contains("\"theme_default_ink_tools\"") {
+                s.theme_default_ink_tools = Settings::default().theme_default_ink_tools;
+            }
+            s
+        }
+        None => Settings::default(),
+    };
     settings.normalize();
     Ok(settings)
 }

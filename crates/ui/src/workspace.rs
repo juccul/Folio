@@ -1910,7 +1910,7 @@ impl NotesView {
         let targets: std::collections::HashMap<Id, f32> = dragging
             .map(|drag| drag.offsets().into_iter().collect())
             .unwrap_or_default();
-        for id in self.open_tabs.clone() {
+        for (index, id) in self.open_tabs.clone().into_iter().enumerate() {
             let Some(n) = self.controller.notes.iter().find(|n| n.id == id) else {
                 continue;
             };
@@ -1981,20 +1981,20 @@ impl NotesView {
                         e.motion(crate::motion::SETTLE).animated_changes()
                     }
                 })
+                .el(move |e| {
+                    e.on_layout_tx(move |_: &mut crate::AppState, r: [f32; 4], tx: &mut rune::Tx| {
+                        if offset == 0. {
+                            bounds.borrow_mut().insert(id, (r[0], r[2]));
+                        }
+                        tx.live_only();
+                    })
+                })
+                // What `tab_scroll.scroll_to` brings into view.
                 .child(
-                    canvas(
-                        move |layout, _, _| {
-                            if offset == 0. {
-                                bounds.borrow_mut().insert(
-                                    id,
-                                    (f32::from(layout.origin.x), f32::from(layout.size.width)),
-                                );
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
+                    div()
+                        .id(SharedString::from(format!("document-tabs-row-{index}")))
+                        .absolute()
+                        .inset_0(),
                 )
                 // The outer tab consumes presses after its child controls
                 // have registered clicks and tab drags.
@@ -2818,11 +2818,13 @@ impl NotesView {
                     .items_center()
                     .gap_1()
                     .child(
+                        // The count sits under the title: beside it, long
+                        // documents' counts ran under the header buttons.
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_end()
-                            .gap_2()
+                            .flex_col()
                             .child(
                                 div()
                                     .text_sm()
@@ -2833,6 +2835,7 @@ impl NotesView {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(theme.muted))
+                                    .truncate()
                                     .child(format!("{} of {total}", current + 1)),
                             ),
                     )

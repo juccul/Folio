@@ -326,8 +326,18 @@ impl Controller {
     /// Return the detected LaTeX metadata when the pointer hovers over an auto-completed answer
     /// on the current page. Bounds are computed live so moving/erasing strokes stays accurate.
     pub fn hovered_auto_math_answer(&self) -> Option<AutoMathHoverInfo> {
+        if self.auto_math_solved_rows.is_empty() {
+            return None;
+        }
         let cursor = self.cursor?;
         let page = self.page();
+        if !self
+            .auto_math_solved_rows
+            .iter()
+            .any(|row| row.note == self.active && row.page == page.id)
+        {
+            return None;
+        }
         let hidden = page.hidden_sources();
         for row in self.auto_math_solved_rows.iter().rev() {
             if row.note != self.active || row.page != page.id {

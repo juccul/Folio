@@ -81,18 +81,30 @@ impl Thumbnails {
         touched: u64,
         mut release: impl FnMut(Arc<RenderImage>),
     ) {
-        if !self.entries.contains_key(&id)
-            && self.entries.len() >= 24
-            && let Some(oldest) = self
+        const MAX_THUMBNAIL_ENTRIES: usize = 64;
+        const MAX_THUMBNAIL_BYTES: usize = 24 * 1024 * 1024;
+        let entry_bytes = |entry: &Thumbnail| -> usize {
+            entry.image.as_ref().map_or(0, |img| img.byte_len())
+        };
+        let mut total_bytes: usize = self.entries.values().map(entry_bytes).sum();
+        while (!self.entries.contains_key(&id) && self.entries.len() >= MAX_THUMBNAIL_ENTRIES)
+            || (self.entries.len() > 8 && total_bytes > MAX_THUMBNAIL_BYTES)
+        {
+            let Some(oldest) = self
                 .entries
                 .iter()
-                .filter(|(id, _)| !self.pending.contains_key(id))
+                .filter(|(k, _)| **k != id && !self.pending.contains_key(*k))
                 .min_by_key(|(_, entry)| entry.touched)
                 .map(|(id, _)| *id)
-        {
+            else {
+                break;
+            };
             self.covers.retain(|_, cover| cover.page_id != oldest);
-            if let Some(image) = self.entries.remove(&oldest).and_then(|entry| entry.image) {
-                release(image);
+            if let Some(removed) = self.entries.remove(&oldest) {
+                total_bytes = total_bytes.saturating_sub(entry_bytes(&removed));
+                if let Some(image) = removed.image {
+                    release(image);
+                }
             }
         }
         let previous = self.entries.remove(&id);
@@ -402,7 +414,9 @@ impl NotesView {
                 folio_export::raster_page_thumbnail(&page, &assets, edge)
                     .map(|p| {
                         let aspect = p.width() as f32 / p.height() as f32;
-                        (graph::image(p.width(), p.height(), p.take()), aspect)
+                        let image = graph::image(p.width(), p.height(), p.take());
+                        let _ = image.pixels();
+                        (image, aspect)
                     })
                     .map_err(|e| e.to_string())
             });

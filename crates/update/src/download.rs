@@ -1,9 +1,5 @@
 //! Bounded, resumable downloads, published only after length and digest checks.
-use crate::manifest::Asset;
-use reqwest::{
-    blocking::Client,
-    header::{CONTENT_RANGE, RANGE},
-};
+use crate::{http::Client, manifest::Asset};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -14,6 +10,16 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
 
 pub fn verified(path: &Path, asset: &Asset) -> bool {
     let Ok(mut file) = File::open(path) else {
@@ -31,7 +37,7 @@ pub fn verified(path: &Path, asset: &Asset) -> bool {
             Err(_) => return false,
         }
     }
-    format!("{:x}", hash.finalize()) == asset.sha256
+    hex_lower(&hash.finalize()) == asset.sha256
 }
 fn range_start(value: &str, offset: u64, size: u64) -> bool {
     let Some(value) = value.strip_prefix("bytes ") else {
@@ -71,23 +77,17 @@ pub fn fetch(
     }
     let mut request = client.get(&asset.url).header("Accept-Encoding", "identity");
     if offset != 0 {
-        request = request.header(RANGE, format!("bytes={offset}-"));
+        request = request.header("Range", format!("bytes={offset}-"));
     }
-    let mut response = request
-        .send()
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
-    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+    let mut response = request.send()?.error_for_status()?;
+    if response.status() == 206 {
         if !response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|h| h.to_str().ok())
+            .header("content-range")
             .is_some_and(|h| range_start(h, offset, asset.size))
         {
             return Err("The server returned an invalid download range".into());
         }
-    } else if response.status() == reqwest::StatusCode::OK {
+    } else if response.status() == 200 {
         offset = 0; // Servers may ignore Range; replace rather than append.
     } else {
         return Err("Unexpected download response".into());
@@ -177,7 +177,7 @@ mod tests {
     fn asset(url: String, bytes: &[u8]) -> Asset {
         Asset {
             url,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: hex_lower(&Sha256::digest(bytes)),
             size: bytes.len() as u64,
         }
     }

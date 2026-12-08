@@ -57,6 +57,13 @@ pub struct Polled {
 /// Polls the UI-thread futures once, with `view` reachable through
 /// [`WeakView::update`].
 pub fn poll(view: &mut NotesView) -> Polled {
+    let empty = LOCAL.with(|l| l.borrow().is_empty()) && SPAWNED.with(|s| s.borrow().is_empty());
+    if empty {
+        return Polled {
+            finished: false,
+            deadline: None,
+        };
+    }
     VIEW.with(|v| v.set(view as *mut NotesView));
     DEADLINE.with(|d| d.set(None));
     let waker = std::task::Waker::from(Arc::new(WindowWaker));
@@ -195,6 +202,28 @@ impl TaskPool {
     }
 }
 
+struct ThreadWaker(std::thread::Thread);
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
 /// Runs futures on a shared background worker pool.
 #[derive(Clone, Copy)]
 pub struct BackgroundExecutor;
@@ -206,7 +235,7 @@ impl BackgroundExecutor {
         let slot = Arc::new(Mutex::new(None));
         let result = slot.clone();
         TaskPool::global().push(Box::new(move || {
-            let value = futures::executor::block_on(future);
+            let value = block_on(future);
             if let Ok(mut slot) = result.lock() {
                 *slot = Some(value);
             }

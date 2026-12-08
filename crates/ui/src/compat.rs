@@ -575,11 +575,139 @@ enum Dir {
     Col,
 }
 
+/// Zero-allocation representation for common `Div` layout/visual/a11y operations,
+/// avoiding thousands of per-frame `Box<dyn FnOnce(El) -> El>` heap allocations.
+enum DivOp {
+    Grow(f32),
+    Shrink,
+    Shrink0,
+    GrowShrink,
+    FlexWrap,
+    ItemsCenter,
+    ItemsStart,
+    ItemsEnd,
+    ItemsStretch,
+    JustifyCenter,
+    JustifyStart,
+    JustifyEnd,
+    JustifyBetween,
+    JustifyAround,
+    SelfCenter,
+    SelfStart,
+    SelfEnd,
+    Gap(f32),
+    Gaps(f32, f32),
+    Padding(f32),
+    Px(f32),
+    Py(f32),
+    Pt(f32),
+    Pb(f32),
+    Pl(f32),
+    Pr(f32),
+    Mt(f32),
+    Mb(f32),
+    Ml(f32),
+    Mr(f32),
+    Mx(f32),
+    My(f32),
+    MinW(f32),
+    MinH(f32),
+    MaxW(f32),
+    MaxH(f32),
+    BorderDash(f32, f32),
+    Opacity(f32),
+    ShadowSm,
+    ShadowMd,
+    ShadowLg,
+    ShadowXl,
+    Shadow2xl,
+    Cursor(Cursor),
+    Hit,
+    Role(&'static str),
+    Label(String),
+    Help(String),
+    Focusable(bool),
+    KeyFocusable(String),
+    Checked(bool),
+    PressScale(f32),
+    TrackBounds(String),
+    Custom(Box<dyn FnOnce(El) -> El>),
+}
+
+impl DivOp {
+    #[inline]
+    fn apply(self, e: El) -> El {
+        match self {
+            DivOp::Grow(v) => e.grow(v),
+            DivOp::Shrink => e.shrink(),
+            DivOp::Shrink0 => e.el_shrink0(),
+            DivOp::GrowShrink => e.grow(1.).shrink(),
+            DivOp::FlexWrap => e.flex_wrap(),
+            DivOp::ItemsCenter => e.items_center(),
+            DivOp::ItemsStart => e.items_start(),
+            DivOp::ItemsEnd => e.items_end(),
+            DivOp::ItemsStretch => e.items_stretch(),
+            DivOp::JustifyCenter => e.justify_center(),
+            DivOp::JustifyStart => e.justify_start(),
+            DivOp::JustifyEnd => e.justify_end(),
+            DivOp::JustifyBetween => e.justify_between(),
+            DivOp::JustifyAround => e.justify_around(),
+            DivOp::SelfCenter => e.self_center(),
+            DivOp::SelfStart => e.self_start(),
+            DivOp::SelfEnd => e.self_end(),
+            DivOp::Gap(v) => e.gap(v),
+            DivOp::Gaps(a, b) => e.gaps(a, b),
+            DivOp::Padding(v) => e.padding(v),
+            DivOp::Px(v) => e.px(v),
+            DivOp::Py(v) => e.py(v),
+            DivOp::Pt(v) => e.pt(v),
+            DivOp::Pb(v) => e.pb(v),
+            DivOp::Pl(v) => e.pl(v),
+            DivOp::Pr(v) => e.pr(v),
+            DivOp::Mt(v) => e.mt(v),
+            DivOp::Mb(v) => e.mb(v),
+            DivOp::Ml(v) => e.ml(v),
+            DivOp::Mr(v) => e.mr(v),
+            DivOp::Mx(v) => e.mx(v),
+            DivOp::My(v) => e.my(v),
+            DivOp::MinW(v) => e.min_w(v),
+            DivOp::MinH(v) => e.min_h(v),
+            DivOp::MaxW(v) => e.max_w(v),
+            DivOp::MaxH(v) => e.max_h(v),
+            DivOp::BorderDash(a, b) => e.border_dash(a, b),
+            DivOp::Opacity(o) => e.opacity(o),
+            DivOp::ShadowSm => e.box_shadow(shadow(0., 1., 2., 0x0000000d)),
+            DivOp::ShadowMd => e
+                .box_shadow(shadow(0., 4., 6., 0x0000001a))
+                .box_shadow(shadow(0., 2., 4., 0x0000000f)),
+            DivOp::ShadowLg => e
+                .box_shadow(shadow(0., 10., 15., 0x0000001a))
+                .box_shadow(shadow(0., 4., 6., 0x0000000d)),
+            DivOp::ShadowXl => e.box_shadow(shadow(0., 20., 25., 0x0000001a)),
+            DivOp::Shadow2xl => e.box_shadow(shadow(0., 25., 50., 0x00000040)),
+            DivOp::Cursor(c) => e.cursor(c),
+            DivOp::Hit => e.hit(),
+            DivOp::Role(r) => e.role(r),
+            DivOp::Label(l) => e.label(l),
+            DivOp::Help(h) => e.help(h),
+            DivOp::Focusable(on) => e.focusable(on),
+            DivOp::KeyFocusable(k) => e.key(k).focusable(true),
+            DivOp::Checked(on) => e.checked(on),
+            DivOp::PressScale(s) => e.press_scale(s),
+            DivOp::TrackBounds(key) => e.on_layout_tx(move |s: &mut crate::AppState, r: [f32; 4], tx: &mut Tx| {
+                s.view.get_mut().accessibility.set_bounds(&key, r);
+                tx.live_only();
+            }),
+            DivOp::Custom(f) => f(e),
+        }
+    }
+}
+
 /// GPUI's `div()`: a styled box with children and handlers.
 pub struct Div {
     display: Display,
     dir: Dir,
-    ops: Vec<Box<dyn FnOnce(El) -> El>>,
+    ops: smallvec::SmallVec<[DivOp; 8]>,
     text: TextProps,
     children: Vec<AnyElement>,
     border: [f32; 4],
@@ -622,7 +750,7 @@ pub fn div() -> Div {
     Div {
         display: Display::Block,
         dir: Dir::Row,
-        ops: Vec::new(),
+        ops: smallvec::SmallVec::new(),
         text: TextProps::default(),
         children: Vec::new(),
         border: [0.; 4],
@@ -650,14 +778,19 @@ pub fn div() -> Div {
 }
 
 macro_rules! spacing {
-    ($($name:ident => $method:ident, $value:expr;)*) => {
-        $(pub fn $name(self) -> Self { self.op(|e| e.$method($value * REM)) })*
+    ($($name:ident => $variant:ident, $value:expr;)*) => {
+        $(pub fn $name(self) -> Self { self.push_op(DivOp::$variant($value * REM)) })*
     };
 }
 
 impl Div {
+    #[inline]
+    fn push_op(mut self, op: DivOp) -> Self {
+        self.ops.push(op);
+        self
+    }
     fn op(mut self, f: impl FnOnce(El) -> El + 'static) -> Self {
-        self.ops.push(Box::new(f));
+        self.ops.push(DivOp::Custom(Box::new(f)));
         self
     }
     /// Applies an arbitrary Rune builder call to the element.
@@ -708,7 +841,7 @@ impl Div {
             };
         }
         for op in self.ops {
-            e = op(e);
+            e = op.apply(e);
         }
         if let Some(bg) = self.bg {
             e = e.fill(bg);
@@ -944,233 +1077,233 @@ impl Div {
         self
     }
     pub fn flex_1(self) -> Self {
-        self.op(|e| e.grow(1.).shrink())
+        self.push_op(DivOp::GrowShrink)
     }
     pub fn flex_grow(self) -> Self {
-        self.op(|e| e.grow(1.))
+        self.push_op(DivOp::Grow(1.))
     }
     pub fn flex_none(self) -> Self {
-        self.op(|e| e.el_shrink0())
+        self.push_op(DivOp::Shrink0)
     }
     pub fn flex_shrink_0(self) -> Self {
-        self.op(|e| e.el_shrink0())
+        self.push_op(DivOp::Shrink0)
     }
     pub fn flex_shrink(self) -> Self {
-        self.op(|e| e.shrink())
+        self.push_op(DivOp::Shrink)
     }
     pub fn flex_wrap(self) -> Self {
-        self.op(|e| e.flex_wrap())
+        self.push_op(DivOp::FlexWrap)
     }
     pub fn items_center(self) -> Self {
-        self.op(|e| e.items_center())
+        self.push_op(DivOp::ItemsCenter)
     }
     pub fn items_start(self) -> Self {
-        self.op(|e| e.items_start())
+        self.push_op(DivOp::ItemsStart)
     }
     pub fn items_end(self) -> Self {
-        self.op(|e| e.items_end())
+        self.push_op(DivOp::ItemsEnd)
     }
     pub fn items_stretch(self) -> Self {
-        self.op(|e| e.items_stretch())
+        self.push_op(DivOp::ItemsStretch)
     }
     pub fn justify_center(self) -> Self {
-        self.op(|e| e.justify_center())
+        self.push_op(DivOp::JustifyCenter)
     }
     pub fn justify_start(self) -> Self {
-        self.op(|e| e.justify_start())
+        self.push_op(DivOp::JustifyStart)
     }
     pub fn justify_end(self) -> Self {
-        self.op(|e| e.justify_end())
+        self.push_op(DivOp::JustifyEnd)
     }
     pub fn justify_between(self) -> Self {
-        self.op(|e| e.justify_between())
+        self.push_op(DivOp::JustifyBetween)
     }
     pub fn justify_around(self) -> Self {
-        self.op(|e| e.justify_around())
+        self.push_op(DivOp::JustifyAround)
     }
     pub fn self_center(self) -> Self {
-        self.op(|e| e.self_center())
+        self.push_op(DivOp::SelfCenter)
     }
     pub fn self_start(self) -> Self {
-        self.op(|e| e.self_start())
+        self.push_op(DivOp::SelfStart)
     }
     pub fn self_end(self) -> Self {
-        self.op(|e| e.self_end())
+        self.push_op(DivOp::SelfEnd)
     }
     pub fn content_center(self) -> Self {
         self
     }
     pub fn gap(self, g: impl Into<Length>) -> Self {
         let g = g.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.gap(g))
+        self.push_op(DivOp::Gap(g))
     }
     pub fn gap_x(self, g: impl Into<Length>) -> Self {
         let g = g.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.gaps(0., g))
+        self.push_op(DivOp::Gaps(0., g))
     }
     pub fn gap_y(self, g: impl Into<Length>) -> Self {
         let g = g.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.gaps(g, 0.))
+        self.push_op(DivOp::Gaps(g, 0.))
     }
     spacing! {
-        gap_0 => gap, 0.;
-        gap_0p5 => gap, 0.125;
-        gap_1 => gap, 0.25;
-        gap_1p5 => gap, 0.375;
-        gap_2 => gap, 0.5;
-        gap_2p5 => gap, 0.625;
-        gap_3 => gap, 0.75;
-        gap_4 => gap, 1.;
-        gap_5 => gap, 1.25;
-        gap_6 => gap, 1.5;
-        gap_8 => gap, 2.;
-        p_0 => padding, 0.;
-        p_0p5 => padding, 0.125;
-        p_1 => padding, 0.25;
-        p_1p5 => padding, 0.375;
-        p_2 => padding, 0.5;
-        p_2p5 => padding, 0.625;
-        p_3 => padding, 0.75;
-        p_4 => padding, 1.;
-        p_5 => padding, 1.25;
-        p_6 => padding, 1.5;
-        p_8 => padding, 2.;
-        px_0 => px, 0.;
-        px_0p5 => px, 0.125;
-        px_1 => px, 0.25;
-        px_1p5 => px, 0.375;
-        px_2 => px, 0.5;
-        px_2p5 => px, 0.625;
-        px_3 => px, 0.75;
-        px_4 => px, 1.;
-        px_5 => px, 1.25;
-        px_6 => px, 1.5;
-        px_7 => px, 1.75;
-        px_8 => px, 2.;
-        py_0 => py, 0.;
-        py_0p5 => py, 0.125;
-        py_1 => py, 0.25;
-        py_1p5 => py, 0.375;
-        py_2 => py, 0.5;
-        py_2p5 => py, 0.625;
-        py_3 => py, 0.75;
-        py_4 => py, 1.;
-        py_5 => py, 1.25;
-        py_6 => py, 1.5;
-        py_8 => py, 2.;
-        pt_0 => pt, 0.;
-        pt_1 => pt, 0.25;
-        pt_1p5 => pt, 0.375;
-        pt_2 => pt, 0.5;
-        pt_3 => pt, 0.75;
-        pt_4 => pt, 1.;
-        pt_5 => pt, 1.25;
-        pt_6 => pt, 1.5;
-        pb_0 => pb, 0.;
-        pb_1 => pb, 0.25;
-        pb_2 => pb, 0.5;
-        pb_3 => pb, 0.75;
-        pb_4 => pb, 1.;
-        pb_6 => pb, 1.5;
-        pl_0 => pl, 0.;
-        pl_1 => pl, 0.25;
-        pl_2 => pl, 0.5;
-        pl_3 => pl, 0.75;
-        pl_4 => pl, 1.;
-        pl_6 => pl, 1.5;
-        pr_0 => pr, 0.;
-        pr_1 => pr, 0.25;
-        pr_3 => pr, 0.75;
-        pr_4 => pr, 1.;
-        mt_1 => mt, 0.25;
-        mt_2 => mt, 0.5;
-        mt_3 => mt, 0.75;
-        mt_4 => mt, 1.;
-        mt_6 => mt, 1.5;
-        mb_1 => mb, 0.25;
-        mb_2 => mb, 0.5;
-        mb_3 => mb, 0.75;
-        mb_4 => mb, 1.;
-        ml_1 => ml, 0.25;
-        ml_2 => ml, 0.5;
-        ml_4 => ml, 1.;
-        mr_1 => mr, 0.25;
-        mr_2 => mr, 0.5;
-        mx_1 => mx, 0.25;
-        mx_1p5 => mx, 0.375;
-        mx_0p5 => mx, 0.125;
-        pb_0p5 => pb, 0.125;
-        pt_0p5 => pt, 0.125;
-        pb_10 => pb, 2.5;
-        pt_10 => pt, 2.5;
-        mb_5 => mb, 1.25;
-        mt_5 => mt, 1.25;
-        mb_6 => mb, 1.5;
-        mt_8 => mt, 2.;
-        mx_3 => mx, 0.75;
-        mx_4 => mx, 1.;
-        my_3 => my, 0.75;
-        pl_5 => pl, 1.25;
-        pr_2 => pr, 0.5;
-        pr_6 => pr, 1.5;
-        pt_8 => pt, 2.;
-        pb_5 => pb, 1.25;
-        pb_8 => pb, 2.;
-        mx_2 => mx, 0.5;
-        my_1 => my, 0.25;
-        my_2 => my, 0.5;
+        gap_0 => Gap, 0.;
+        gap_0p5 => Gap, 0.125;
+        gap_1 => Gap, 0.25;
+        gap_1p5 => Gap, 0.375;
+        gap_2 => Gap, 0.5;
+        gap_2p5 => Gap, 0.625;
+        gap_3 => Gap, 0.75;
+        gap_4 => Gap, 1.;
+        gap_5 => Gap, 1.25;
+        gap_6 => Gap, 1.5;
+        gap_8 => Gap, 2.;
+        p_0 => Padding, 0.;
+        p_0p5 => Padding, 0.125;
+        p_1 => Padding, 0.25;
+        p_1p5 => Padding, 0.375;
+        p_2 => Padding, 0.5;
+        p_2p5 => Padding, 0.625;
+        p_3 => Padding, 0.75;
+        p_4 => Padding, 1.;
+        p_5 => Padding, 1.25;
+        p_6 => Padding, 1.5;
+        p_8 => Padding, 2.;
+        px_0 => Px, 0.;
+        px_0p5 => Px, 0.125;
+        px_1 => Px, 0.25;
+        px_1p5 => Px, 0.375;
+        px_2 => Px, 0.5;
+        px_2p5 => Px, 0.625;
+        px_3 => Px, 0.75;
+        px_4 => Px, 1.;
+        px_5 => Px, 1.25;
+        px_6 => Px, 1.5;
+        px_7 => Px, 1.75;
+        px_8 => Px, 2.;
+        py_0 => Py, 0.;
+        py_0p5 => Py, 0.125;
+        py_1 => Py, 0.25;
+        py_1p5 => Py, 0.375;
+        py_2 => Py, 0.5;
+        py_2p5 => Py, 0.625;
+        py_3 => Py, 0.75;
+        py_4 => Py, 1.;
+        py_5 => Py, 1.25;
+        py_6 => Py, 1.5;
+        py_8 => Py, 2.;
+        pt_0 => Pt, 0.;
+        pt_1 => Pt, 0.25;
+        pt_1p5 => Pt, 0.375;
+        pt_2 => Pt, 0.5;
+        pt_3 => Pt, 0.75;
+        pt_4 => Pt, 1.;
+        pt_5 => Pt, 1.25;
+        pt_6 => Pt, 1.5;
+        pb_0 => Pb, 0.;
+        pb_1 => Pb, 0.25;
+        pb_2 => Pb, 0.5;
+        pb_3 => Pb, 0.75;
+        pb_4 => Pb, 1.;
+        pb_6 => Pb, 1.5;
+        pl_0 => Pl, 0.;
+        pl_1 => Pl, 0.25;
+        pl_2 => Pl, 0.5;
+        pl_3 => Pl, 0.75;
+        pl_4 => Pl, 1.;
+        pl_6 => Pl, 1.5;
+        pr_0 => Pr, 0.;
+        pr_1 => Pr, 0.25;
+        pr_3 => Pr, 0.75;
+        pr_4 => Pr, 1.;
+        mt_1 => Mt, 0.25;
+        mt_2 => Mt, 0.5;
+        mt_3 => Mt, 0.75;
+        mt_4 => Mt, 1.;
+        mt_6 => Mt, 1.5;
+        mb_1 => Mb, 0.25;
+        mb_2 => Mb, 0.5;
+        mb_3 => Mb, 0.75;
+        mb_4 => Mb, 1.;
+        ml_1 => Ml, 0.25;
+        ml_2 => Ml, 0.5;
+        ml_4 => Ml, 1.;
+        mr_1 => Mr, 0.25;
+        mr_2 => Mr, 0.5;
+        mx_1 => Mx, 0.25;
+        mx_1p5 => Mx, 0.375;
+        mx_0p5 => Mx, 0.125;
+        pb_0p5 => Pb, 0.125;
+        pt_0p5 => Pt, 0.125;
+        pb_10 => Pb, 2.5;
+        pt_10 => Pt, 2.5;
+        mb_5 => Mb, 1.25;
+        mt_5 => Mt, 1.25;
+        mb_6 => Mb, 1.5;
+        mt_8 => Mt, 2.;
+        mx_3 => Mx, 0.75;
+        mx_4 => Mx, 1.;
+        my_3 => My, 0.75;
+        pl_5 => Pl, 1.25;
+        pr_2 => Pr, 0.5;
+        pr_6 => Pr, 1.5;
+        pt_8 => Pt, 2.;
+        pb_5 => Pb, 1.25;
+        pb_8 => Pb, 2.;
+        mx_2 => Mx, 0.5;
+        my_1 => My, 0.25;
+        my_2 => My, 0.5;
     }
     pub fn p(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.padding(v))
+        self.push_op(DivOp::Padding(v))
     }
     pub fn px(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.px(v))
+        self.push_op(DivOp::Px(v))
     }
     pub fn py(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.py(v))
+        self.push_op(DivOp::Py(v))
     }
     pub fn pt(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.pt(v))
+        self.push_op(DivOp::Pt(v))
     }
     pub fn pb(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.pb(v))
+        self.push_op(DivOp::Pb(v))
     }
     pub fn pl(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.pl(v))
+        self.push_op(DivOp::Pl(v))
     }
     pub fn pr(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.pr(v))
+        self.push_op(DivOp::Pr(v))
     }
     pub fn mt(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.mt(v))
+        self.push_op(DivOp::Mt(v))
     }
     pub fn mb(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.mb(v))
+        self.push_op(DivOp::Mb(v))
     }
     pub fn ml(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.ml(v))
+        self.push_op(DivOp::Ml(v))
     }
     pub fn mr(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.mr(v))
+        self.push_op(DivOp::Mr(v))
     }
     pub fn mx(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.mx(v))
+        self.push_op(DivOp::Mx(v))
     }
     pub fn my(self, v: impl Into<Length>) -> Self {
         let v = v.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.my(v))
+        self.push_op(DivOp::My(v))
     }
     pub fn w(mut self, w: impl Into<Length>) -> Self {
         self.width = Some(w.into());
@@ -1197,18 +1330,18 @@ impl Div {
     }
     pub fn min_w(self, w: impl Into<Length>) -> Self {
         let v = w.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.min_w(v))
+        self.push_op(DivOp::MinW(v))
     }
     pub fn min_h(self, h: impl Into<Length>) -> Self {
         let v = h.into().resolve().unwrap_or(0.);
-        self.op(move |e| e.min_h(v))
+        self.push_op(DivOp::MinH(v))
     }
     pub fn max_w(self, w: impl Into<Length>) -> Self {
         match w.into() {
             Length::Relative(_) => self,
             other => {
                 let v = other.resolve().unwrap_or(0.);
-                self.op(move |e| e.max_w(v))
+                self.push_op(DivOp::MaxW(v))
             }
         }
     }
@@ -1217,15 +1350,15 @@ impl Div {
             Length::Relative(_) => self,
             other => {
                 let v = other.resolve().unwrap_or(0.);
-                self.op(move |e| e.max_h(v))
+                self.push_op(DivOp::MaxH(v))
             }
         }
     }
     pub fn min_w_0(self) -> Self {
-        self.op(|e| e.min_w(0.))
+        self.push_op(DivOp::MinW(0.))
     }
     pub fn min_h_0(self) -> Self {
-        self.op(|e| e.min_h(0.))
+        self.push_op(DivOp::MinH(0.))
     }
     pub fn absolute(mut self) -> Self {
         self.absolute = true;
@@ -1378,37 +1511,31 @@ impl Div {
         self
     }
     pub fn border_dashed(self) -> Self {
-        self.op(|e| e.border_dash(4., 3.))
+        self.push_op(DivOp::BorderDash(4., 3.))
     }
     pub fn opacity(self, o: f32) -> Self {
-        self.op(move |e| e.opacity(o))
+        self.push_op(DivOp::Opacity(o))
     }
     pub fn invisible(self) -> Self {
-        self.op(|e| e.opacity(0.))
+        self.push_op(DivOp::Opacity(0.))
     }
     pub fn visible(self) -> Self {
         self
     }
     pub fn shadow_sm(self) -> Self {
-        self.op(|e| e.box_shadow(shadow(0., 1., 2., 0x0000000d)))
+        self.push_op(DivOp::ShadowSm)
     }
     pub fn shadow_md(self) -> Self {
-        self.op(|e| {
-            e.box_shadow(shadow(0., 4., 6., 0x0000001a))
-                .box_shadow(shadow(0., 2., 4., 0x0000000f))
-        })
+        self.push_op(DivOp::ShadowMd)
     }
     pub fn shadow_lg(self) -> Self {
-        self.op(|e| {
-            e.box_shadow(shadow(0., 10., 15., 0x0000001a))
-                .box_shadow(shadow(0., 4., 6., 0x0000000d))
-        })
+        self.push_op(DivOp::ShadowLg)
     }
     pub fn shadow_xl(self) -> Self {
-        self.op(|e| e.box_shadow(shadow(0., 20., 25., 0x0000001a)))
+        self.push_op(DivOp::ShadowXl)
     }
     pub fn shadow_2xl(self) -> Self {
-        self.op(|e| e.box_shadow(shadow(0., 25., 50., 0x00000040)))
+        self.push_op(DivOp::Shadow2xl)
     }
     pub fn shadow(self, shadows: Vec<BoxShadow>) -> Self {
         self.op(move |mut e| {
@@ -1426,41 +1553,56 @@ impl Div {
         })
     }
     pub fn cursor_pointer(self) -> Self {
-        self.op(|e| e.cursor(Cursor::Pointer))
+        self.push_op(DivOp::Cursor(Cursor::Pointer))
     }
     pub fn cursor_default(self) -> Self {
-        self.op(|e| e.cursor(Cursor::Default))
+        self.push_op(DivOp::Cursor(Cursor::Default))
     }
     pub fn cursor_text(self) -> Self {
-        self.op(|e| e.cursor(Cursor::Text))
+        self.push_op(DivOp::Cursor(Cursor::Text))
     }
     pub fn cursor_grab(self) -> Self {
-        self.op(|e| e.cursor(Cursor::Grab))
+        self.push_op(DivOp::Cursor(Cursor::Grab))
     }
     pub fn cursor_grabbing(self) -> Self {
-        self.op(|e| e.cursor(Cursor::Grabbing))
+        self.push_op(DivOp::Cursor(Cursor::Grabbing))
     }
     pub fn cursor_move(self) -> Self {
-        self.op(|e| e.cursor(Cursor::Move))
+        self.push_op(DivOp::Cursor(Cursor::Move))
     }
     pub fn cursor_crosshair(self) -> Self {
-        self.op(|e| e.cursor(Cursor::Crosshair))
+        self.push_op(DivOp::Cursor(Cursor::Crosshair))
     }
     pub fn cursor_not_allowed(self) -> Self {
-        self.op(|e| e.cursor(Cursor::NotAllowed))
+        self.push_op(DivOp::Cursor(Cursor::NotAllowed))
     }
     pub fn cursor_ew_resize(self) -> Self {
-        self.op(|e| e.cursor(Cursor::ResizeColumn))
+        self.push_op(DivOp::Cursor(Cursor::ResizeColumn))
     }
     pub fn cursor_ns_resize(self) -> Self {
-        self.op(|e| e.cursor(Cursor::ResizeRow))
+        self.push_op(DivOp::Cursor(Cursor::ResizeRow))
     }
     pub fn cursor(self, c: Cursor) -> Self {
-        self.op(move |e| e.cursor(c))
+        self.push_op(DivOp::Cursor(c))
     }
     /// Takes the pointer so elements under this one see no hover or press.
     pub fn occlude(self) -> Self {
-        self.op(|e| e.hit())
+        self.push_op(DivOp::Hit)
+    }
+    pub fn hover_bg(mut self, c: Color) -> Self {
+        self.hover_bg = Some(c);
+        self
+    }
+    pub fn press_bg(mut self, c: Color) -> Self {
+        self.press_bg = Some(c);
+        self
+    }
+    pub fn focus_border_color(mut self, c: Color) -> Self {
+        self.focus_border = Some(c);
+        self
+    }
+    pub fn press_scale(self, scale: f32) -> Self {
+        self.push_op(DivOp::PressScale(scale))
     }
     pub fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
         let s = f(StyleRefinement::default());
@@ -1567,7 +1709,7 @@ impl Div {
     }
     pub fn truncate(mut self) -> Self {
         self.text.truncate = Some(true);
-        self.op(|e| e.min_w(0.))
+        self.push_op(DivOp::MinW(0.))
     }
     pub fn text_ellipsis(mut self) -> Self {
         self.text.truncate = Some(true);
@@ -1601,25 +1743,22 @@ impl Div {
 
     // ------------------------------------------------------------ a11y
     pub fn role(self, role: &'static str) -> Self {
-        self.op(move |e| e.role(role))
+        self.push_op(DivOp::Role(role))
     }
     pub fn label(self, label: impl Into<String>) -> Self {
-        let label = label.into();
-        self.op(move |e| e.label(label))
+        self.push_op(DivOp::Label(label.into()))
     }
     pub fn tooltip_text(self, text: impl Into<String>) -> Self {
-        let text = text.into();
-        self.op(move |e| e.help(text))
+        self.push_op(DivOp::Help(text.into()))
     }
     pub fn focusable(self) -> Self {
-        self.op(|e| e.focusable(true))
+        self.push_op(DivOp::Focusable(true))
     }
     pub fn tab_stop(self, on: bool) -> Self {
-        self.op(move |e| e.focusable(on))
+        self.push_op(DivOp::Focusable(on))
     }
     pub fn track_focus(self, focus: &FocusHandle) -> Self {
-        let key = focus.0.clone();
-        self.op(move |e| e.key(key).focusable(true))
+        self.push_op(DivOp::KeyFocusable(focus.0.clone()))
     }
 
     // ------------------------------------------------------------ handlers
@@ -1697,16 +1836,10 @@ impl Div {
     }
     /// Records this element's window bounds under `key` each layout.
     pub fn track_bounds(self, key: impl Into<String>) -> Self {
-        let key = key.into();
-        self.op(move |e| {
-            e.on_layout_tx(move |s: &mut crate::AppState, r: [f32; 4], tx: &mut Tx| {
-                s.view.get_mut().accessibility.set_bounds(&key, r);
-                tx.live_only();
-            })
-        })
+        self.push_op(DivOp::TrackBounds(key.into()))
     }
     pub fn checked(self, on: bool) -> Self {
-        self.op(move |e| e.checked(on))
+        self.push_op(DivOp::Checked(on))
     }
     pub fn on_key_down(self, listener: Listener<KeyDownEvent>) -> Self {
         self.op(move |e| {
@@ -2429,9 +2562,10 @@ fn virtual_range(count: usize, row: f32, offset: f32, viewport: f32) -> (usize, 
     if count == 0 || row <= 0. {
         return (0, 0);
     }
-    let viewport = if viewport > 0. { viewport } else { 1600. };
-    let first = ((offset - viewport) / row).floor().max(0.) as usize;
-    let last = ((offset + viewport * 2.) / row).ceil().max(0.) as usize;
+    let viewport = if viewport > 0. { viewport } else { 900. };
+    let overscan = (viewport * 0.35).max(row * 2.);
+    let first = ((offset - overscan) / row).floor().max(0.) as usize;
+    let last = ((offset + viewport + overscan) / row).ceil().max(0.) as usize;
     (first.min(count), last.min(count).max(first.min(count)))
 }
 /// A scrolling list of `count` rows of equal height `row` (layout points)
@@ -2777,8 +2911,9 @@ impl Div {
     pub fn max_w_full(self) -> Self {
         self
     }
+    /// GPUI's `flex: 0 1 auto`: Rune elements only shrink when asked to.
     pub fn flex_initial(self) -> Self {
-        self
+        self.op(|e| e.shrink())
     }
     pub fn top_full(mut self) -> Self {
         self.full = Some(rune::Side::Bottom);

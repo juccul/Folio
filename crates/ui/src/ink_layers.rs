@@ -92,12 +92,12 @@ impl InkBatch {
 }
 
 pub(super) fn high_zoom_clip(visible: Rect, density: f32) -> Option<Rect> {
-    if !density.is_finite() || density <= 2. {
+    if !density.is_finite() || density <= 2.5 {
         return None;
     }
-    let margin = (visible.width().max(visible.height()) * 0.35).max(64.);
+    let margin = (visible.width().max(visible.height()) * 0.5).max(96.);
     let padded = visible.expand(margin);
-    let step = (256. / density).max(32.);
+    let step = (512. / density).max(64.);
     Some(Rect {
         min: folio_document::Point::new(
             (padded.min.x / step).floor() * step,

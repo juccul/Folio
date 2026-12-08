@@ -18,7 +18,8 @@ anyhow = "1"
 rusqlite = { version = "0.40", features = ["bundled", "backup"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "dd672fc8257a1bfb55d2e8595f585fc411e709df", features = ["native-file-dialog"] }
+sha2 = "0.11"
+rune = { git = "https://github.com/anomalyco/rune", rev = "dd672fc8257a1bfb55d2e8595f585fc411e709df", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "native-file-dialog"] }
 
 [patch.crates-io]
 winit = { path = "vendor/winit" }
@@ -45,15 +46,13 @@ opt-level = 3
 [profile.dev.package.usvg]
 opt-level = 3
 [profile.dev.package.folio-ink]
-opt-level = 3
-[profile.dev.package.folio-export]
-opt-level = 3
+opt-level = 2
 [profile.test]
 debug = 0
 [profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
+opt-level = 2
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = "symbols"
 
@@ -61,25 +60,18 @@ strip = "symbols"
 [profile.perf]
 inherits = "release"
 opt-level = 3
-lto = "thin"
+lto = false
 codegen-units = 16
 strip = false
 
-# The canvas is rasterized on the CPU; size-optimizing the rasterizer makes
-# every frame several times slower.
+# Keep hot CPU rasterization, ink geometry, and neural inference at full optimization.
 [profile.release.package.tiny-skia]
 opt-level = 3
 [profile.release.package.tiny-skia-path]
 opt-level = 3
-
+[profile.release.package.rune-image]
+opt-level = 3
 [profile.release.package.folio-ink]
-opt-level = "s"
-
-[profile.release.package.folio-document]
-opt-level = "s"
-
-[profile.release.package.folio-canvas]
-opt-level = "s"
-
+opt-level = 3
 [profile.release.package.folio-recognition]
 opt-level = 3

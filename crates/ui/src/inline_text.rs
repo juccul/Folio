@@ -284,17 +284,35 @@ impl NotesView {
         )
     }
     pub(super) fn text_formatting_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let page = self.controller.page();
         let selection = &self.controller.session().selection;
-        let text = page.order.iter().find_map(|id| {
-            if !selection.contains(id) {
-                return None;
+        if selection.is_empty() {
+            self.font_menu = None;
+            return None;
+        }
+        let page = self.controller.page();
+        let text = if selection.len() <= 32 || selection.len() * 4 < page.order.len() {
+            let mut best: Option<(usize, &folio_document::TextBlock)> = None;
+            let positions = &self.controller.session().order_positions;
+            for id in selection {
+                if let Some(Object::Text(t)) = page.objects.get(id).map(Arc::as_ref) {
+                    let pos = positions.get(id).copied().unwrap_or(usize::MAX);
+                    if best.is_none_or(|(p, _)| pos < p) {
+                        best = Some((pos, t));
+                    }
+                }
             }
-            match page.objects.get(id)?.as_ref() {
-                Object::Text(t) => Some(t.clone()),
-                _ => None,
-            }
-        });
+            best.map(|(_, t)| t.clone())
+        } else {
+            page.order.iter().find_map(|id| {
+                if !selection.contains(id) {
+                    return None;
+                }
+                match page.objects.get(id)?.as_ref() {
+                    Object::Text(t) => Some(t.clone()),
+                    _ => None,
+                }
+            })
+        };
         // The font menu belongs to the selected text box.
         let Some(text) = text else {
             self.font_menu = None;

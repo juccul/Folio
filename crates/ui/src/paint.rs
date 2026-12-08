@@ -522,6 +522,11 @@ impl RenderImage {
                 .clone(),
         )
     }
+    pub fn byte_len(&self) -> usize {
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4)
+    }
     /// The image as Rune pixels (straight alpha).
     pub fn pixels(&self) -> rune::Pixels {
         self.pixels
@@ -578,6 +583,43 @@ pub fn take_images_ready() -> bool {
     IMAGES_READY.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+const MAX_FILE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+fn evict_file_image_cache(
+    cache: &mut HashMap<std::path::PathBuf, FileImageState>,
+    keep_path: Option<&std::path::Path>,
+) {
+    let image_bytes = |state: &FileImageState| -> usize {
+        match state {
+            FileImageState::Ready(_, Some(img)) => {
+                (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4)
+            }
+            _ => 0,
+        }
+    };
+    let mut total_bytes: usize = cache.values().map(image_bytes).sum();
+    while cache.len() >= 96 || total_bytes > MAX_FILE_IMAGE_BYTES {
+        let Some(oldest) = cache
+            .iter()
+            .filter_map(|(key, state)| match state {
+                FileImageState::Ready(used, _)
+                    if keep_path.is_none_or(|keep| key.as_path() != keep) =>
+                {
+                    Some((*used, key))
+                }
+                _ => None,
+            })
+            .min_by_key(|(used, _)| *used)
+            .map(|(_, key)| key.clone())
+        else {
+            break;
+        };
+        if let Some(removed) = cache.remove(&oldest) {
+            total_bytes = total_bytes.saturating_sub(image_bytes(&removed));
+        }
+    }
+}
+
 fn file_image_decoder() -> &'static FileImageDecoder {
     FILE_IMAGE_DECODER.get_or_init(|| {
         let cache: Arc<std::sync::Mutex<HashMap<std::path::PathBuf, FileImageState>>> =
@@ -617,7 +659,8 @@ fn file_image_decoder() -> &'static FileImageDecoder {
                         let mut c = cache.lock().expect("image cache");
                         if matches!(c.get(&path), Some(FileImageState::Pending(g)) if *g == generation)
                         {
-                            c.insert(path, FileImageState::Ready(generation, decoded));
+                            c.insert(path.clone(), FileImageState::Ready(generation, decoded));
+                            evict_file_image_cache(&mut c, Some(path.as_path()));
                             true
                         } else {
                             false
@@ -658,20 +701,7 @@ impl ImageSource {
                         }
                     };
                 }
-                while cache.len() >= 96 {
-                    let Some(oldest) = cache
-                        .iter()
-                        .filter_map(|(key, state)| match state {
-                            FileImageState::Ready(used, _) => Some((*used, key)),
-                            FileImageState::Pending(_) => None,
-                        })
-                        .min_by_key(|(used, _)| *used)
-                        .map(|(_, key)| key.clone())
-                    else {
-                        break;
-                    };
-                    cache.remove(&oldest);
-                }
+                evict_file_image_cache(&mut cache, None);
                 let generation = decoder
                     .next_gen
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -871,6 +901,7 @@ enum Op {
         path: Arc<sk::Path>,
         paint: sk::Paint<'static>,
         stroke: sk::Stroke,
+        dash_hash: u64,
         transform: sk::Transform,
     },
     Image {
@@ -1034,6 +1065,7 @@ impl Raster {
                     paint,
                     stroke,
                     transform,
+                    ..
                 } => pixmap.stroke_path(&path, &paint, &stroke, shift(transform), mask),
                 Op::Image {
                     pixmap: image,
@@ -1148,11 +1180,25 @@ impl Raster {
         else {
             return;
         };
+        let dash_hash = match dash {
+            Some(intervals) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                1u8.hash(&mut h);
+                intervals.len().hash(&mut h);
+                for &v in intervals {
+                    v.to_bits().hash(&mut h);
+                }
+                h.finish()
+            }
+            None => 0,
+        };
         self.record(
             Op::Stroke {
                 path: path.clone(),
                 paint,
                 stroke,
+                dash_hash,
                 transform,
             },
             Some(bounds),
@@ -1183,27 +1229,25 @@ impl Raster {
     }
     /// Round-capped polylines (window points, widths in canvas points) as
     /// one GPU shape.
-    pub fn polylines(&mut self, lines: Vec<(Vec<[f32; 2]>, f32)>, color: Rgba) {
+    pub fn polylines(&mut self, mut lines: Vec<(Vec<[f32; 2]>, f32)>, color: Rgba) {
         let s = self.scale;
+        let inv_s = 1. / s;
         let t = self.transform;
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        let mut mapped = Vec::with_capacity(lines.len());
-        for (points, width) in lines {
-            let pad = width / 2. + 1.;
-            let points = points
-                .into_iter()
-                .map(|[x, y]| {
-                    let mut p = sk::Point::from_xy(x, y);
-                    t.map_point(&mut p);
-                    let p = [p.x / s, p.y / s];
-                    x0 = x0.min(p[0] - pad);
-                    y0 = y0.min(p[1] - pad);
-                    x1 = x1.max(p[0] + pad);
-                    y1 = y1.max(p[1] + pad);
-                    p
-                })
-                .collect::<Vec<_>>();
-            mapped.push((points, width));
+        for (points, width) in &mut lines {
+            let pad = *width * 0.5 + 1.;
+            for p in points.iter_mut() {
+                let mut sp = sk::Point::from_xy(p[0], p[1]);
+                t.map_point(&mut sp);
+                let mx = sp.x * inv_s;
+                let my = sp.y * inv_s;
+                p[0] = mx;
+                p[1] = my;
+                x0 = x0.min(mx - pad);
+                y0 = y0.min(my - pad);
+                x1 = x1.max(mx + pad);
+                y1 = y1.max(my + pad);
+            }
         }
         if x1 <= x0 || y1 <= y0 || !x0.is_finite() || !y1.is_finite() {
             return;
@@ -1218,11 +1262,11 @@ impl Raster {
         self.flush();
         let opaque = Rgba { a: 1., ..color };
         let mut shape = rune::Shape::new();
-        for (points, width) in mapped {
-            let points = points
-                .into_iter()
-                .map(|[x, y]| [x - x0, y - y0])
-                .collect::<Vec<_>>();
+        for (mut points, width) in lines {
+            for p in &mut points {
+                p[0] -= x0;
+                p[1] -= y0;
+            }
             shape = shape.stroke_with(points, false, width, rune::LineCap::Round, opaque.color());
         }
         let clip = self.clip().filter(|c| {
@@ -1648,7 +1692,22 @@ struct RunSlot {
 #[derive(PartialEq)]
 enum RunContent {
     Fingerprint(u64),
-    Pixels(Vec<u8>),
+    PixelHash(u64),
+}
+
+fn hash_rgba(rgba: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (rgba.len() as u64);
+    let mut chunks = rgba.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        h ^= word;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for &b in chunks.remainder() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// A hash of what a run of solid-colour fills and strokes paints, or `None`
@@ -1708,12 +1767,11 @@ fn run_fingerprint(ops: &[(Op, Option<sk::Rect>)], bounds: [f32; 4]) -> Option<u
                 path: p,
                 paint: q,
                 stroke,
+                dash_hash,
                 transform: t,
             } => {
-                if stroke.dash.is_some() {
-                    return None;
-                }
                 1u8.hash(&mut h);
+                dash_hash.hash(&mut h);
                 path(&mut h, p);
                 if !paint(&mut h, q) {
                     return None;
@@ -1755,7 +1813,7 @@ fn paint_canvas(
                 .flat_map(|(_, slots)| slots.iter())
                 .filter_map(|slot| match slot.content {
                     RunContent::Fingerprint(f) => Some(f),
-                    RunContent::Pixels(_) => None,
+                    RunContent::PixelHash(_) => None,
                 })
                 .collect()
         });
@@ -1776,19 +1834,24 @@ fn display_list(key: &str, items: Vec<Item>) -> rune::El {
     let mut children = Vec::with_capacity(items.len());
     let mut images: HashMap<u64, u32> = HashMap::new();
     let (mut quads, mut runs, mut shapes) = (0usize, 0usize, 0usize);
-    let reserved: std::collections::HashSet<(u32, u32, u64)> = items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Run {
-                width,
-                height,
-                rgba: None,
-                fingerprint: Some(f),
-                ..
-            } => Some((*width, *height, *f)),
-            _ => None,
-        })
-        .collect();
+    let has_runs = items.iter().any(|item| matches!(item, Item::Run { .. }));
+    let reserved: std::collections::HashSet<(u32, u32, u64)> = if has_runs {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Run {
+                    width,
+                    height,
+                    rgba: None,
+                    fingerprint: Some(f),
+                    ..
+                } => Some((*width, *height, *f)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let frame = CANVAS_FRAME.with(|f| f.get());
     CANVAS_RUNS.with(|slots| {
         let mut slots = slots.borrow_mut();
@@ -1806,8 +1869,20 @@ fn display_list(key: &str, items: Vec<Item>) -> rune::El {
                     radii,
                     border,
                 } => {
-                    let mut e = rune::el()
-                        .key(format!("q{quads}"))
+                    static QUAD_KEYS: std::sync::OnceLock<Vec<&'static str>> =
+                        std::sync::OnceLock::new();
+                    let quad_key = QUAD_KEYS
+                        .get_or_init(|| {
+                            (0..512)
+                                .map(|i| -> &'static str { Box::leak(format!("q{i}").into_boxed_str()) })
+                                .collect()
+                        })
+                        .get(quads)
+                        .copied();
+                    let mut e = match quad_key {
+                        Some(k) => rune::el().key(k),
+                        None => rune::el().key(format!("q{quads}")),
+                    }
                         .absolute(rect[0], rect[1])
                         .size(rect[2], rect[3])
                         .fill(color);
@@ -1899,7 +1974,7 @@ fn display_list(key: &str, items: Vec<Item>) -> rune::El {
                                 .unwrap_or_else(|| RunSlot {
                                     pixels: rune::Pixels::new(),
                                     size: (0, 0),
-                                    content: RunContent::Pixels(Vec::new()),
+                                    content: RunContent::PixelHash(0),
                                 });
                             match fingerprint {
                                 Some(f) => {
@@ -1907,11 +1982,12 @@ fn display_list(key: &str, items: Vec<Item>) -> rune::El {
                                     slot.content = RunContent::Fingerprint(f);
                                 }
                                 None => {
+                                    let h = hash_rgba(&rgba);
                                     let unchanged = slot.size == size
-                                        && matches!(&slot.content, RunContent::Pixels(p) if *p == rgba);
+                                        && matches!(slot.content, RunContent::PixelHash(prev) if prev == h);
                                     if !unchanged {
-                                        slot.pixels.set(width, height, rgba.clone());
-                                        slot.content = RunContent::Pixels(rgba);
+                                        slot.pixels.set(width, height, rgba);
+                                        slot.content = RunContent::PixelHash(h);
                                     }
                                 }
                             }
@@ -2033,10 +2109,11 @@ impl Canvas {
             .id(key)
             .children(painted.map(AnyElement::El))
             .el(move |e| {
-                e.on_layout(move |_: &mut crate::AppState, r: [f32; 4]| {
+                e.on_layout_tx(move |_: &mut crate::AppState, r: [f32; 4], tx: &mut rune::Tx| {
                     CANVAS_RECTS.with(|rects| {
                         rects.borrow_mut().insert(layout_key.clone(), r);
                     });
+                    tx.live_only();
                 })
             })
     }
@@ -2083,10 +2160,11 @@ pub fn view_canvas(
             elements.map_or(AnyElement::Empty, AnyElement::El)
         })))
         .el(move |e| {
-            e.on_layout(move |_: &mut crate::AppState, r: [f32; 4]| {
+            e.on_layout_tx(move |_: &mut crate::AppState, r: [f32; 4], tx: &mut rune::Tx| {
                 CANVAS_RECTS.with(|rects| {
                     rects.borrow_mut().insert(key.to_owned(), r);
                 });
+                tx.live_only();
             })
         })
 }

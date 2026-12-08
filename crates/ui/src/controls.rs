@@ -74,8 +74,17 @@ impl NotesView {
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let label = label.into();
-        self.control(
+        self.button_inner(id.into(), label.into(), active, cx, std::rc::Rc::new(action))
+    }
+    fn button_inner(
+        &self,
+        id: SharedString,
+        label: SharedString,
+        active: bool,
+        cx: &mut Context<Self>,
+        action: accessibility::Callback,
+    ) -> Stateful<Div> {
+        self.control_inner(
             id,
             label.clone(),
             div().min_w_0().truncate().child(label).into_any_element(),
@@ -93,16 +102,26 @@ impl NotesView {
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        self.control_inner(id.into(), label.into(), content, active, cx, std::rc::Rc::new(action))
+    }
+    fn control_inner(
+        &self,
+        id: SharedString,
+        label: SharedString,
+        content: AnyElement,
+        active: bool,
+        cx: &mut Context<Self>,
+        action: accessibility::Callback,
+    ) -> Stateful<Div> {
         let theme = Theme::new(&self.controller.settings);
-        let id: String = id.into();
-        let label: String = label.into();
+        let id: String = id;
+        let label: String = label;
         let window_control = id.starts_with("window-");
         let id_is_doc_menu = id.starts_with("doc-menu-");
         let enabled = self.control_enabled(&id, cx);
-        let hover_id = id.clone();
-        // Controls sit on glass: clear at rest, tinted when hovered (Rune
-        // fades the hover tint in and out) or active.
-        let glide = accessibility::glide_group(&id);
+        // Compute semantics once instead of 5 separate times per control.
+        let sem = accessibility::semantics(&id);
+        let glide = sem.glide_group();
         let background = theme.tint(if active && glide.is_none() { 1. } else { 0. });
         // Pressed controls give a little, as physical keys do; wide rows
         // (menu items) less than compact buttons, small steppers a touch more.
@@ -124,7 +143,7 @@ impl NotesView {
             || id.starts_with("plus-")
         {
             0.86
-        } else if accessibility::role(&id) == "switch" {
+        } else if sem.role == "switch" {
             0.92
         } else if [
             "doc-menu-",
@@ -155,7 +174,6 @@ impl NotesView {
             && self.menu_only_overlay()
             && self.control_enabled_behind(id.as_str(), false, cx);
         let dimmed = !enabled && !behind_menu;
-        let action: accessibility::Callback = std::rc::Rc::new(action);
         let (_node, focus) = self.accessibility.control(
             id.as_str(),
             &label,
@@ -165,12 +183,24 @@ impl NotesView {
             !self.blocking_overlay() || self.building_overlay || window_control,
             cx,
         );
-        let control_key = id.clone();
-        let pressed_key = id.clone();
+        let needs_hover = enabled
+            && (id.starts_with("page-")
+                || id.starts_with("wheel-")
+                || matches!(
+                    id.as_str(),
+                    "recognize-text"
+                        | "recognize-math"
+                        | "index-handwriting"
+                        | "math-use-selection"
+                        | "math-read-selection"
+                        | "math-read-text"
+                        | "math-read-next"
+                ));
+        let control_key: std::rc::Rc<str> = std::rc::Rc::from(id.as_str());
+        let pressed_key = control_key.clone();
         let id_for_bounds = id.clone();
-        let role_key = id.clone();
         let accessible_label = accessibility::Accessibility::label_for(&id, &label);
-        div()
+        let mut el = div()
             .id(id)
             .relative()
             .track_focus(&focus)
@@ -198,7 +228,7 @@ impl NotesView {
                             || matches!(event.keystroke.key.as_str(), "up" | "down");
                         if along
                             && let Some(focus) = this.accessibility.menu_neighbor(
-                                control_key.as_str(),
+                                &control_key,
                                 prefix,
                                 forward,
                             )
@@ -211,7 +241,6 @@ impl NotesView {
                     }
                     if matches!(event.keystroke.key.as_str(), "left" | "right")
                         && let Some(id) = control_key
-                            .as_str()
                             .strip_prefix("folder-")
                             .and_then(|id| Id::parse_str(id).ok())
                     {
@@ -233,7 +262,6 @@ impl NotesView {
                         }
                     }
                     if let Some(id) = control_key
-                        .as_str()
                         .strip_prefix("folder-")
                         .and_then(|id| Id::parse_str(id).ok())
                         && this.navigate_folder_control(id, forward, window, cx)
@@ -244,7 +272,7 @@ impl NotesView {
                     }
                     if let Some((callback, focus)) = this
                         .accessibility
-                        .group_neighbor(control_key.as_str(), forward)
+                        .group_neighbor(&control_key, forward)
                     {
                         focus.focus(window);
                         callback(this, window, cx);
@@ -262,11 +290,6 @@ impl NotesView {
             .py_2()
             .border_1()
             .border_color(transparent_black())
-            // Document menu items opened by pointer show the ring only once
-            // the keyboard is used in the menu.
-            .when(!id_is_doc_menu || self.document_menu_keyboard, move |s| {
-                s.focus(move |s| s.border_color(rgb(theme.ring)))
-            })
             .rounded(px(theme.radius))
             .text_sm()
             .text_color(rgb(if destructive {
@@ -274,30 +297,40 @@ impl NotesView {
             } else {
                 theme.ink
             }))
-            .bg(background)
-            .when(glide.is_some(), |s| s.lock_bg().selection_member(active))
-            // A control that opened a menu keeps its hover tint, so the tint
-            // fades out as the pointer leaves rather than vanishing with
-            // the click.
-            .when((enabled || behind_menu) && (!active || glide.is_some()), move |s| {
-                s.hover(move |s| s.bg(theme.tint(1.)))
-            })
-            .when(enabled, move |s| s.el(move |e| e.press_scale(press_scale)))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            .bg(background);
+        // Document menu items opened by pointer show the ring only once
+        // the keyboard is used in the menu.
+        if !id_is_doc_menu || self.document_menu_keyboard {
+            el = el.focus_border_color(rgb(theme.ring).into_color());
+        }
+        if glide.is_some() {
+            el = el.lock_bg().selection_member(active);
+        }
+        // A control that opened a menu keeps its hover tint, so the tint
+        // fades out as the pointer leaves rather than vanishing with
+        // the click.
+        if (enabled || behind_menu) && (!active || glide.is_some()) {
+            el = el.hover_bg(theme.tint(1.).into_color());
+        }
+        if enabled {
+            el = el.press_scale(press_scale).press_bg(theme.press_wash().into_color()).cursor_pointer();
+        }
+        if needs_hover {
+            let hover_key = pressed_key.clone();
+            el = el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 // Page thumbnails and the tool wheel draw their own hover
                 // state (a ring, a painted segment), so they still follow it.
-                if enabled && (hover_id.starts_with("page-") || hover_id.starts_with("wheel-")) {
+                if hover_key.starts_with("page-") || hover_key.starts_with("wheel-") {
                     this.motion.borrow_mut().hover(
-                        hover_id.as_str(),
+                        &hover_key,
                         *hovered,
                         this.controller.settings.reduce_motion,
                     );
                     cx.notify();
                 }
-                if enabled
-                    && *hovered
+                if *hovered
                     && matches!(
-                        hover_id.as_str(),
+                        hover_key.as_ref(),
                         "recognize-text"
                             | "recognize-math"
                             | "index-handwriting"
@@ -309,50 +342,51 @@ impl NotesView {
                 {
                     this.controller.prepare_recognition();
                 }
-            }))
-            // Held, a control's highlight dims below its hover tint; let go,
-            // it fades back up while the control springs back to size.
-            .active(move |s| if enabled { s.bg(theme.press_wash()) } else { s })
-            .opacity(if dimmed { 0.4 } else { 1. })
-            .when(enabled, |s| s.cursor_pointer())
-            // In a selection group the chosen member's tint is one highlight
-            // that glides to the next choice. Each member keeps the slot so
-            // its content never changes place.
-            .when_some(glide, move |s, group| {
-                s.child(div().absolute().inset_0().when(active, move |slot| {
-                    let id = format!("glide-{group}");
-                    slot.child(
-                        div()
-                            .id(id.clone())
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(theme.radius))
-                            .bg(theme.tint(1.))
-                            .el(move |e| {
-                                e.matched(id)
-                                    .motion(crate::motion::GLIDE)
-                                    .animated_changes()
-                            }),
-                    )
-                }))
-            })
+            }));
+        }
+        if dimmed {
+            el = el.opacity(0.4);
+        }
+        // In a selection group the chosen member's tint is one highlight
+        // that glides to the next choice. Each member keeps the slot so
+        // its content never changes place.
+        if let Some(group) = glide {
+            let mut slot = div().absolute().inset_0();
+            if active {
+                let gid = format!("glide-{group}");
+                slot = slot.child(
+                    div()
+                        .id(gid.clone())
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(theme.radius))
+                        .bg(theme.tint(1.))
+                        .el(move |e| {
+                            e.matched(gid)
+                                .motion(crate::motion::GLIDE)
+                                .animated_changes()
+                        }),
+                );
+            }
+            el = el.child(slot);
+        }
+        el = el
             .child(content)
             .track_bounds(id_for_bounds)
-            .role(accessibility::role(&role_key))
-            .label(accessible_label)
-            .when(
-                accessibility::toggles(&role_key) || accessibility::selects(&role_key),
-                |s| s.checked(active),
-            )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if enabled {
-                    this.pointer_activation = !event.is_keyboard();
-                    this.last_pressed = Some((pressed_key.clone(), std::time::Instant::now()));
-                    action(this, window, cx);
-                    this.pointer_activation = false;
-                    cx.notify();
-                }
-            }))
+            .role(sem.role)
+            .label(accessible_label);
+        if sem.toggle || sem.selects() {
+            el = el.checked(active);
+        }
+        el.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            if enabled {
+                this.pointer_activation = !event.is_keyboard();
+                this.last_pressed = Some((pressed_key.to_string(), std::time::Instant::now()));
+                action(this, window, cx);
+                this.pointer_activation = false;
+                cx.notify();
+            }
+        }))
     }
     /// Whether the control `id` can be used right now.
     ///

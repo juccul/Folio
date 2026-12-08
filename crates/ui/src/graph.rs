@@ -60,17 +60,24 @@ pub(super) fn image(
 }
 
 pub(super) fn unpremultiply(pixels: &mut [u8]) {
+    const INV_ALPHA: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut a = 1usize;
+        while a < 256 {
+            table[a] = ((255u32 << 16) + (a as u32 / 2)) / a as u32;
+            a += 1;
+        }
+        table
+    };
     for pixel in pixels.as_chunks_mut::<4>().0 {
-        let a = pixel[3] as u32;
+        let a = pixel[3];
         if a == 255 || a == 0 {
             continue;
         }
-        for channel in pixel.iter_mut().take(3) {
-            *channel = (*channel as u32 * 255 + a / 2)
-                .checked_div(a)
-                .unwrap_or(0)
-                .min(255) as u8;
-        }
+        let inv = INV_ALPHA[a as usize];
+        pixel[0] = (((pixel[0] as u32) * inv + 0x8000) >> 16).min(255) as u8;
+        pixel[1] = (((pixel[1] as u32) * inv + 0x8000) >> 16).min(255) as u8;
+        pixel[2] = (((pixel[2] as u32) * inv + 0x8000) >> 16).min(255) as u8;
     }
 }
 

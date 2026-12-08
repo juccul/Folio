@@ -7,9 +7,10 @@ pub fn snapshots(root: &Path) -> Result<Vec<PathBuf>> {
     let mut entries = std::fs::read_dir(root)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("notes.recovery-") && n.ends_with(".sqlite3"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("notes.recovery-")
+                    && (n.ends_with(".sqlite3") || n.ends_with(".sqlite3.gz"))
+            })
         })
         .collect::<Vec<_>>();
     entries.sort();
@@ -24,7 +25,38 @@ fn read_only(path: &Path) -> Result<Connection> {
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     Ok(conn)
 }
+fn materialize_snapshot(snapshot: &Path, destination: &Path) -> Result<()> {
+    if snapshot
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".sqlite3.gz"))
+    {
+        use flate2::read::GzDecoder;
+        let input = std::fs::File::open(snapshot)?;
+        let mut dec = GzDecoder::new(std::io::BufReader::new(input));
+        let mut output = std::fs::File::create(destination)?;
+        std::io::copy(&mut dec, &mut output)?;
+    } else {
+        std::fs::copy(snapshot, destination)?;
+    }
+    Ok(())
+}
 fn healthy(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".sqlite3.gz"))
+    {
+        let tmp = std::env::temp_dir().join(format!("folio-snap-check-{}.sqlite3", Id::new_v4()));
+        let ok = materialize_snapshot(path, &tmp).is_ok()
+            && read_only(&tmp)
+                .and_then(|c| {
+                    Ok(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?)
+                })
+                .is_ok_and(|s| s == "ok");
+        let _ = std::fs::remove_file(&tmp);
+        return ok;
+    }
     read_only(path)
         .and_then(|c| Ok(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?))
         .is_ok_and(|s| s == "ok")
@@ -54,7 +86,7 @@ pub fn recover(root: &Path) -> Result<RecoveryReport> {
         let snapshot = snapshots(root)?.into_iter().find(|p| healthy(p));
         let database = destination.join("notes.sqlite3");
         if let Some(snapshot) = snapshot {
-            std::fs::copy(&snapshot, &database)?;
+            materialize_snapshot(&snapshot, &database)?;
             let store = Store::open(&database)?;
             report.recovered_notes = store.list_notes()?.len();
             report.snapshot = Some(snapshot);
@@ -84,11 +116,13 @@ pub fn recover(root: &Path) -> Result<RecoveryReport> {
                 let mut seen_objects = HashSet::new();
                 let mut headers = original
                     .prepare("SELECT header FROM pages WHERE note_id=?1 ORDER BY position")?;
-                for row in headers.query_map([&note], |r| r.get::<_, String>(0))? {
-                    let header: PageHeader = match row.and_then(|data| {
-                        serde_json::from_str(&data)
-                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-                    }) {
+                let mut header_rows = headers.query([&note])?;
+                while let Some(row) = header_rows.next()? {
+                    let header: PageHeader = match row
+                        .get_ref(0)
+                        .map_err(Error::from)
+                        .and_then(crate::binary::decode_page_header_ref)
+                    {
                         Ok(value) => value,
                         Err(e) => {
                             report.issues.push(format!("Page in {note}: {e}"));
@@ -299,103 +333,137 @@ pub fn quarantine_orphans(root: &Path) -> Result<usize> {
     let mut databases = vec![root.join("notes.sqlite3")];
     databases.extend(snapshots(root)?);
     for path in databases {
-        let connection = read_only(&path)?;
-        // A damaged snapshot prevents cleanup rather than guessing its references.
-        // Validate note metadata readability without decompressing every ink stroke.
+        let mut temp_file = None;
+        let open_path = if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".sqlite3.gz"))
         {
-            let mut query = connection.prepare("SELECT metadata FROM notes")?;
-            for row in query.query_map([], |r| r.get::<_, String>(0))? {
-                let _: NoteMetadata = serde_json::from_str(&row?)?;
+            let tmp = std::env::temp_dir()
+                .join(format!("folio-gc-snap-{}.sqlite3", Id::new_v4()));
+            materialize_snapshot(&path, &tmp)?;
+            temp_file = Some(tmp.clone());
+            tmp
+        } else {
+            path.clone()
+        };
+        let scan_result = (|| -> Result<()> {
+            let connection = read_only(&open_path)?;
+            // A damaged snapshot prevents cleanup rather than guessing its references.
+            // Validate note metadata readability without decompressing every ink stroke.
+            {
+                let mut query = connection.prepare("SELECT metadata FROM notes")?;
+                for row in query.query_map([], |r| r.get::<_, String>(0))? {
+                    let _: NoteMetadata = serde_json::from_str(&row?)?;
+                }
             }
-        }
-        let store = Store { connection, path };
-        if let Some(preferences) = store.setting::<serde_json::Value>("preferences")?
-            && let Some(templates) = preferences.get("templates").and_then(|v| v.as_array())
-        {
-            for template in templates {
-                for key in ["asset", "preview"] {
-                    if let Some(name) = template.get(key).and_then(|v| v.as_str()) {
-                        keep.insert(name.into());
+            let store = Store {
+                connection,
+                path: open_path.clone(),
+            };
+            if let Some(preferences) = store.setting::<serde_json::Value>("preferences")?
+                && let Some(templates) = preferences.get("templates").and_then(|v| v.as_array())
+            {
+                for template in templates {
+                    for key in ["asset", "preview"] {
+                        if let Some(name) = template.get(key).and_then(|v| v.as_str()) {
+                            keep.insert(name.into());
+                        }
                     }
                 }
             }
-        }
-        // Scan page headers directly for PDF backgrounds instead of decoding all strokes.
-        {
-            let mut pages = store.connection.prepare("SELECT header FROM pages")?;
-            for row in pages.query_map([], |r| r.get::<_, String>(0))? {
-                let header: PageHeader = serde_json::from_str(&row?)?;
-                if let Some(background) = &header.properties.pdf {
-                    pdf_references(background, &mut keep);
+            // Scan page headers directly for PDF backgrounds instead of decoding all strokes.
+            {
+                let mut pages = store.connection.prepare("SELECT header FROM pages")?;
+                let mut rows = pages.query([])?;
+                while let Some(row) = rows.next()? {
+                    let header = crate::binary::decode_page_header_ref(row.get_ref(0)?)?;
+                    if let Some(background) = &header.properties.pdf {
+                        pdf_references(background, &mut keep);
+                    }
                 }
             }
-        }
-        // Only JSON text rows can encode Image objects; binary FLS1 blobs are strokes only.
-        for table in ["objects", "drafts"] {
-            let exists: bool = store.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [table],
+            // Only JSON text rows can encode Image objects; binary FLS1/FLS2 blobs are strokes only.
+            for table in ["objects", "drafts"] {
+                let exists: bool = store.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    continue;
+                }
+                let sql = format!("SELECT data FROM {table} WHERE typeof(data)='text'");
+                let mut query = store.connection.prepare(&sql)?;
+                for row in query.query_map([], |r| r.get::<_, String>(0))? {
+                    let object: Object = serde_json::from_str(&row?)?;
+                    if let Object::Image(image) = object {
+                        keep.insert(image.asset);
+                    }
+                }
+            }
+            let has_history: bool = store.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='history')",
+                [],
                 |r| r.get(0),
             )?;
-            if !exists {
-                continue;
+            if !has_history {
+                return Ok(());
             }
-            let sql = format!("SELECT data FROM {table} WHERE typeof(data)='text'");
-            let mut query = store.connection.prepare(&sql)?;
-            for row in query.query_map([], |r| r.get::<_, String>(0))? {
-                let object: Object = serde_json::from_str(&row?)?;
-                if let Object::Image(image) = object {
-                    keep.insert(image.asset);
-                }
-            }
-        }
-        let has_history: bool = store.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='history')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_history {
-            continue;
-        }
-        // Binary FLC1 history blobs encode stroke-only Change::Object commands and
-        // never contain image or PDF references; decode only JSON history records.
-        let mut history = store
-            .connection
-            .prepare("SELECT command FROM history WHERE typeof(command)='text'")?;
-        for row in history.query_map([], |r| r.get::<_, String>(0))? {
-            let command: Command = serde_json::from_str(&row?)?;
-            for change in command.changes {
-                match change {
-                    Change::Object { before, after, .. } => {
-                        for object in before.into_iter().chain(after) {
-                            if let Object::Image(image) = object.as_ref() {
-                                keep.insert(image.asset.clone());
+            // Decode legacy JSON history records and FLC2 blobs flagged with asset references;
+            // skip stroke-only FLC1/FLC2 blobs without decompressing ink geometry.
+            let mut history = store.connection.prepare("SELECT command FROM history")?;
+            let mut rows = history.query([])?;
+            while let Some(row) = rows.next()? {
+                let value = row.get_ref(0)?;
+                let command = match value {
+                    rusqlite::types::ValueRef::Text(bytes) => serde_json::from_slice(bytes)?,
+                    rusqlite::types::ValueRef::Blob(bytes)
+                        if binary::blob_may_have_assets(bytes) =>
+                    {
+                        binary::decode_command_ref(value)?
+                    }
+                    rusqlite::types::ValueRef::Blob(_) => continue,
+                    _ => continue,
+                };
+                for change in command.changes {
+                    match change {
+                        Change::Object { before, after, .. } => {
+                            for object in before.into_iter().chain(after) {
+                                if let Object::Image(image) = object.as_ref() {
+                                    keep.insert(image.asset.clone());
+                                }
                             }
                         }
-                    }
-                    Change::Page { before, after, .. } => {
-                        for page in before.into_iter().chain(after) {
-                            asset_references(
-                                &Document {
-                                    version: FORMAT_VERSION,
-                                    metadata: Document::new("history").metadata,
-                                    pages: vec![page],
-                                },
-                                &mut keep,
-                            );
-                        }
-                    }
-                    Change::Properties { before, after, .. } => {
-                        for properties in [before, after] {
-                            if let Some(pdf) = properties.pdf {
-                                pdf_references(&pdf, &mut keep);
+                        Change::Page { before, after, .. } => {
+                            for page in before.into_iter().chain(after) {
+                                asset_references(
+                                    &Document {
+                                        version: FORMAT_VERSION,
+                                        metadata: Document::new("history").metadata,
+                                        pages: vec![page],
+                                    },
+                                    &mut keep,
+                                );
                             }
                         }
+                        Change::Properties { before, after, .. } => {
+                            for properties in [before, after] {
+                                if let Some(pdf) = properties.pdf {
+                                    pdf_references(&pdf, &mut keep);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            Ok(())
+        })();
+        if let Some(tmp) = temp_file {
+            let _ = std::fs::remove_file(tmp);
         }
+        scan_result?;
     }
     let assets = root.join("assets");
     if !assets.is_dir() {

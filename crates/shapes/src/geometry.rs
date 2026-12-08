@@ -1,22 +1,26 @@
 use folio_document::Point;
 
-pub(crate) fn distance(p: Point, a: Point, b: Point) -> f32 {
+#[inline]
+pub(crate) fn distance_squared(p: Point, a: Point, b: Point) -> f32 {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let length = dx * dx + dy * dy;
     if length < 1e-10 {
-        return p.distance(a);
+        return p.distance_squared(a);
     }
-    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / length;
-    p.distance(a.lerp(b, t.clamp(0., 1.)))
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / length).clamp(0., 1.);
+    let ex = p.x - (a.x + dx * t);
+    let ey = p.y - (a.y + dy * t);
+    ex * ex + ey * ey
 }
 pub(crate) fn clean(points: &[Point]) -> Option<Vec<Point>> {
     let mut out: Vec<Point> = Vec::with_capacity(points.len());
+    const MIN_DIST2: f32 = 0.001 * 0.001;
     for &p in points {
         if !p.x.is_finite() || !p.y.is_finite() {
             return None;
         }
-        if out.last().is_none_or(|last| last.distance(p) > 0.001) {
+        if out.last().is_none_or(|last| last.distance_squared(p) > MIN_DIST2) {
             out.push(p);
         }
     }
@@ -72,35 +76,60 @@ pub(crate) fn simplify(points: &[Point], epsilon: f32) -> Vec<Point> {
     if points.len() < 3 {
         return points.to_vec();
     }
-    let first = points[0];
-    let last = *points.last().unwrap();
-    let (i, error) = points
-        .iter()
-        .enumerate()
-        .skip(1)
-        .take(points.len() - 2)
-        .map(|(i, p)| (i, distance(*p, first, last)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .unwrap();
-    if error <= epsilon {
-        return vec![first, last];
+    let mut out = Vec::with_capacity(16);
+    out.push(points[0]);
+    simplify_into(points, epsilon * epsilon, &mut out);
+    out
+}
+fn simplify_into(points: &[Point], epsilon2: f32, out: &mut Vec<Point>) {
+    let n = points.len();
+    if n < 3 {
+        out.push(points[n - 1]);
+        return;
     }
-    let mut result = simplify(&points[..=i], epsilon);
-    result.pop();
-    result.extend(simplify(&points[i..], epsilon));
-    result
+    let first = points[0];
+    let last = points[n - 1];
+    let dx = last.x - first.x;
+    let dy = last.y - first.y;
+    let len2 = dx * dx + dy * dy;
+    let inv_len2 = if len2 < 1e-10 { 0. } else { 1. / len2 };
+    let mut best_i = 1;
+    let mut best_d2 = -1.0_f32;
+    for (i, &p) in points.iter().enumerate().take(n - 1).skip(1) {
+        let d2 = if inv_len2 == 0. {
+            p.distance_squared(first)
+        } else {
+            let t = (((p.x - first.x) * dx + (p.y - first.y) * dy) * inv_len2).clamp(0., 1.);
+            let ex = p.x - (first.x + dx * t);
+            let ey = p.y - (first.y + dy * t);
+            ex * ex + ey * ey
+        };
+        if d2 >= best_d2 {
+            best_d2 = d2;
+            best_i = i;
+        }
+    }
+    if best_d2 <= epsilon2 {
+        out.push(last);
+        return;
+    }
+    simplify_into(&points[..=best_i], epsilon2, out);
+    simplify_into(&points[best_i..], epsilon2, out);
 }
 pub(crate) fn closed_corners(points: &[Point], epsilon: f32) -> Vec<Point> {
+    let p0 = points[0];
     let far = points
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| points[0].distance(**a).total_cmp(&points[0].distance(**b)))
+        .max_by(|(_, a), (_, b)| p0.distance_squared(**a).total_cmp(&p0.distance_squared(**b)))
         .unwrap()
         .0;
-    let mut result = simplify(&points[..=far], epsilon);
-    result.pop();
-    result.extend(simplify(&points[far..], epsilon));
-    if result.last().is_some_and(|p| p.distance(result[0]) < 0.20) {
+    let epsilon2 = epsilon * epsilon;
+    let mut result = Vec::with_capacity(16);
+    result.push(points[0]);
+    simplify_into(&points[..=far], epsilon2, &mut result);
+    simplify_into(&points[far..], epsilon2, &mut result);
+    if result.last().is_some_and(|p| p.distance_squared(result[0]) < 0.04) {
         result.pop();
     }
     // A starting point in the middle of an edge, or a small closure hook, must
@@ -111,11 +140,11 @@ pub(crate) fn closed_corners(points: &[Point], epsilon: f32) -> Vec<Point> {
         }
         let count = result.len();
         let removable = (0..count).find(|&i| {
-            distance(
+            distance_squared(
                 result[i],
                 result[(i + count - 1) % count],
                 result[(i + 1) % count],
-            ) < epsilon
+            ) < epsilon2
         });
         if let Some(i) = removable {
             result.remove(i);
@@ -127,15 +156,21 @@ pub(crate) fn closed_corners(points: &[Point], epsilon: f32) -> Vec<Point> {
 }
 pub(crate) fn residual(points: &[Point], vertices: &[Point], closed: bool) -> (f32, f32) {
     let edges = vertices.len() - usize::from(!closed);
-    let mut errors = points
-        .iter()
-        .map(|&p| {
-            (0..edges)
-                .map(|i| distance(p, vertices[i], vertices[(i + 1) % vertices.len()]))
-                .fold(f32::INFINITY, f32::min)
-        })
-        .collect::<Vec<_>>();
-    let mean = errors.iter().sum::<f32>() / errors.len() as f32;
+    let mut errors = Vec::with_capacity(points.len());
+    let mut sum = 0.0_f32;
+    for &p in points {
+        let mut best_d2 = f32::INFINITY;
+        for i in 0..edges {
+            let d2 = distance_squared(p, vertices[i], vertices[(i + 1) % vertices.len()]);
+            if d2 < best_d2 {
+                best_d2 = d2;
+            }
+        }
+        let d = best_d2.sqrt();
+        sum += d;
+        errors.push(d);
+    }
+    let mean = sum / errors.len() as f32;
     let percentile = (errors.len() - 1) * 95 / 100;
     let (_, worst, _) = errors.select_nth_unstable_by(percentile, f32::total_cmp);
     (mean, *worst)

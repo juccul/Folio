@@ -547,13 +547,26 @@ impl RopeTable {
     #[inline(always)]
     pub fn apply_vec(&self, v: &mut [f32], pos: usize) {
         let off = pos * self.half_hd;
-        for i in 0..self.half_hd {
-            let c = self.cos[off + i];
-            let s = self.sin[off + i];
-            let x1 = v[2 * i];
-            let x2 = v[2 * i + 1];
-            v[2 * i] = x1 * c - x2 * s;
-            v[2 * i + 1] = x1 * s + x2 * c;
+        if off + self.half_hd <= self.cos.len() {
+            for i in 0..self.half_hd {
+                let c = self.cos[off + i];
+                let s = self.sin[off + i];
+                let x1 = v[2 * i];
+                let x2 = v[2 * i + 1];
+                v[2 * i] = x1 * c - x2 * s;
+                v[2 * i + 1] = x1 * s + x2 * c;
+            }
+        } else {
+            let p = pos as f32;
+            let head_dim = (self.half_hd * 2) as f32;
+            for i in 0..self.half_hd {
+                let angle = p / 10000.0_f32.powf((2 * i) as f32 / head_dim);
+                let (s, c) = angle.sin_cos();
+                let x1 = v[2 * i];
+                let x2 = v[2 * i + 1];
+                v[2 * i] = x1 * c - x2 * s;
+                v[2 * i + 1] = x1 * s + x2 * c;
+            }
         }
     }
 }

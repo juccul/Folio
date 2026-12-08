@@ -10,6 +10,7 @@ folio-ink = { path = "../ink" }
 folio-platform = { path = "../platform" }
 image.workspace = true
 resvg.workspace = true
+ttf-parser = "0.25"
 thiserror.workspace = true
 base64 = "0.22"
 krilla = "=0.8.2"

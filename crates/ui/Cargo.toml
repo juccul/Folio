@@ -14,11 +14,10 @@ folio-ink = { path = "../ink" }
 folio-input = { path = "../input" }
 folio-export = { path = "../export" }
 folio-storage = { path = "../storage" }
+folio-tour-assets = { path = "../tour-assets" }
 folio-update = { path = "../update" }
-folio-platform = { path = "../platform" }
 image.workspace = true
 resvg.workspace = true
 smallvec = "1"
-futures = "0.3"
 # Rune's winit, patched in the workspace with Folio's tablet extension.
 winit = { version = "0.30", default-features = false }

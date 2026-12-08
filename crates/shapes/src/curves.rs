@@ -37,26 +37,37 @@ fn circle(points: &[Point]) -> Option<(Point, f32, f32)> {
         }
     }
     let center = Point::new(matrix[0][3] as f32 / 2., matrix[1][3] as f32 / 2.);
-    let radius = points.iter().map(|p| p.distance(center)).sum::<f32>() / points.len() as f32;
+    let mut dists = Vec::with_capacity(points.len());
+    let mut radius_sum = 0.0_f32;
+    for p in points {
+        let d = p.distance(center);
+        radius_sum += d;
+        dists.push(d);
+    }
+    let radius = radius_sum / points.len() as f32;
     if !(0.08..=1.5).contains(&radius) {
         return None;
     }
-    let error = points
-        .iter()
-        .map(|p| (p.distance(center) / radius - 1.).abs())
-        .sum::<f32>()
-        / points.len() as f32;
+    let inv_r = 1.0 / radius;
+    let error = dists.iter().map(|&d| (d * inv_r - 1.).abs()).sum::<f32>() / points.len() as f32;
     Some((center, radius, error))
 }
 fn sweep(points: &[Point], center: Point, rx: f32, ry: f32) -> Option<(f32, f32)> {
-    let angle = |p: Point| ((p.y - center.y) / ry).atan2((p.x - center.x) / rx);
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    let angle = |p: Point| ((p.y - center.y) * inv_ry).atan2((p.x - center.x) * inv_rx);
     let start = angle(points[0]);
     let mut previous = start;
-    let mut signed = 0.;
-    let mut absolute = 0.;
+    let mut signed = 0.0_f32;
+    let mut absolute = 0.0_f32;
     for &p in &points[1..] {
         let current = angle(p);
-        let delta = (current - previous + PI).rem_euclid(TAU) - PI;
+        let mut delta = current - previous;
+        if delta > PI {
+            delta -= TAU;
+        } else if delta < -PI {
+            delta += TAU;
+        }
         signed += delta;
         absolute += delta.abs();
         previous = current;
@@ -81,14 +92,23 @@ pub(crate) fn fit(points: &[Point]) -> Option<Fit> {
         let aspect = bounds.width() / bounds.height().max(1e-8);
         let closed = (0.80..=1.25).contains(&(turn.abs() / TAU));
         if closed && (0.78..=1.28).contains(&aspect) {
+            let (ds, dc) = (TAU / 96.).sin_cos();
+            let (mut c, mut s) = (1.0_f32, 0.0_f32);
+            let mut vertices = Vec::with_capacity(97);
+            for i in 0..=96 {
+                if i == 96 {
+                    vertices.push(Point::new(center.x + radius, center.y));
+                } else {
+                    vertices.push(Point::new(center.x + radius * c, center.y + radius * s));
+                    let nc = c * dc - s * ds;
+                    let ns = s * dc + c * ds;
+                    c = nc;
+                    s = ns;
+                }
+            }
             return Some(Fit {
                 kind: ShapeKind::Circle,
-                vertices: (0..=96)
-                    .map(|i| {
-                        let a = i as f32 / 96. * TAU;
-                        Point::new(center.x + radius * a.cos(), center.y + radius * a.sin())
-                    })
-                    .collect(),
+                vertices,
                 confidence: (1. - error * 1.2).min(0.99),
             });
         }

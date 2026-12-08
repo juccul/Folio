@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::{
-    blocking::{Connection, Proxy},
+    Connection, Proxy,
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 const PORTAL: &str = "org.freedesktop.portal.Flatpak";
@@ -35,15 +35,16 @@ pub struct Monitor {
 }
 impl Monitor {
     fn proxy(&self) -> Result<Proxy<'_>, String> {
-        Proxy::new(&self.connection, PORTAL, &self.path, MONITOR).map_err(|e| e.to_string())
+        future::block_on(Proxy::new(&self.connection, PORTAL, &self.path, MONITOR))
+            .map_err(|e| e.to_string())
     }
     fn verify_deployment(&self) -> Result<(), String> {
         let (mut reader, writer) = UnixStream::pair().map_err(|e| e.to_string())?;
         reader
             .set_read_timeout(Some(Duration::from_millis(200)))
             .map_err(|e| e.to_string())?;
-        let portal =
-            Proxy::new(&self.connection, PORTAL, OBJECT, PORTAL).map_err(|e| e.to_string())?;
+        let portal = future::block_on(Proxy::new(&self.connection, PORTAL, OBJECT, PORTAL))
+            .map_err(|e| e.to_string())?;
         let fds = HashMap::from([(1u32, zbus::zvariant::Fd::from(writer.as_fd()))]);
         let env: HashMap<&str, &str> = HashMap::new();
         let options: HashMap<&str, Value<'_>> = HashMap::new();
@@ -53,19 +54,18 @@ impl Monitor {
         }
         // LATEST_VERSION reads the actual newly deployed sandbox. This command
         // never opens the app or its library; stdout is the only passed FD.
-        let _: u32 = portal
-            .call(
-                "Spawn",
-                &(
-                    b"/\0".to_vec(),
-                    vec![b"/usr/bin/cat\0".to_vec(), b"/.flatpak-info\0".to_vec()],
-                    fds,
-                    env,
-                    2u32,
-                    options,
-                ),
-            )
-            .map_err(|e| format!("Could not verify the updated Flatpak deployment: {e}"))?;
+        let _: u32 = future::block_on(portal.call(
+            "Spawn",
+            &(
+                b"/\0".to_vec(),
+                vec![b"/usr/bin/cat\0".to_vec(), b"/.flatpak-info\0".to_vec()],
+                fds,
+                env,
+                2u32,
+                options,
+            ),
+        ))
+        .map_err(|e| format!("Could not verify the updated Flatpak deployment: {e}"))?;
         drop(writer);
         let mut bytes = Vec::new();
         let mut buffer = [0u8; 4096];
@@ -110,8 +110,8 @@ impl Monitor {
             return Err("This library is in the sandbox's temporary directory. Move it to persistent app storage before restarting to update".into());
         }
         self.verify_deployment()?;
-        let proxy =
-            Proxy::new(&self.connection, PORTAL, OBJECT, PORTAL).map_err(|e| e.to_string())?;
+        let proxy = future::block_on(Proxy::new(&self.connection, PORTAL, OBJECT, PORTAL))
+            .map_err(|e| e.to_string())?;
         let nul = |s: &[u8]| {
             let mut bytes = s.to_vec();
             bytes.push(0);
@@ -128,8 +128,7 @@ impl Monitor {
         let options: HashMap<&str, Value<'_>> = HashMap::new();
         // LATEST_VERSION; deliberately omit WATCH_BUS so the new instance
         // survives the old instance exiting. It waits for the library lock.
-        let _: u32 = proxy
-            .call("Spawn", &(nul(b"/"), argv, fds, env, 2u32, options))
+        let _: u32 = future::block_on(proxy.call("Spawn", &(nul(b"/"), argv, fds, env, 2u32, options)))
             .map_err(|e| format!("Could not restart through Flatpak: {e}"))?;
         Ok(())
     }
@@ -156,7 +155,7 @@ fn verify_commit(metadata: &str, expected: &str) -> Result<(), String> {
 impl Drop for Monitor {
     fn drop(&mut self) {
         if let Ok(proxy) = self.proxy() {
-            let _: Result<(), _> = proxy.call("Close", &());
+            let _: Result<(), _> = future::block_on(proxy.call("Close", &()));
         }
     }
 }
@@ -165,11 +164,13 @@ pub fn download(
     cancel: &Arc<AtomicBool>,
     progress: impl FnMut(u8),
 ) -> Result<Monitor, String> {
-    let connection = zbus::blocking::connection::Builder::session()
-        .map_err(|e| e.to_string())?
-        .method_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let connection = future::block_on(
+        zbus::connection::Builder::session()
+            .map_err(|e| e.to_string())?
+            .method_timeout(Duration::from_secs(30))
+            .build(),
+    )
+    .map_err(|e| e.to_string())?;
     download_on_connection(connection, expected_commit, cancel, progress)
 }
 fn download_on_connection(
@@ -178,7 +179,8 @@ fn download_on_connection(
     cancel: &Arc<AtomicBool>,
     mut progress: impl FnMut(u8),
 ) -> Result<Monitor, String> {
-    let portal = Proxy::new(&connection, PORTAL, OBJECT, PORTAL).map_err(|e| e.to_string())?;
+    let portal = future::block_on(Proxy::new(&connection, PORTAL, OBJECT, PORTAL))
+        .map_err(|e| e.to_string())?;
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     // Subscribe before creating the object and starting Update: progress can
     // precede its method reply. Filter messages by the returned monitor path.
@@ -191,12 +193,11 @@ fn download_on_connection(
         .build();
     let mut stream = future::block_on(zbus::MessageStream::for_match_rule(
         rule,
-        connection.inner(),
+        &connection,
         Some(256),
     ))
     .map_err(|e| e.to_string())?;
-    let path: OwnedObjectPath = portal
-        .call("CreateUpdateMonitor", &(options,))
+    let path: OwnedObjectPath = future::block_on(portal.call("CreateUpdateMonitor", &(options,)))
         .map_err(|e| format!("This Flatpak installation cannot update itself: {e}"))?;
     let monitor = Monitor {
         connection: connection.clone(),
@@ -211,7 +212,7 @@ fn download_on_connection(
     // user already approved this transaction by clicking Update, so start it
     // directly instead of waiting for the first availability signal.
     let options: HashMap<&str, Value<'_>> = HashMap::new();
-    monitor.proxy()?.call::<_, _, ()>("Update", &("", options)).map_err(|e| format!("Flatpak could not start the update: {e}. If permissions changed, update Folio with your software manager"))?;
+    future::block_on(monitor.proxy()?.call::<_, _, ()>("Update", &("", options))).map_err(|e| format!("Flatpak could not start the update: {e}. If permissions changed, update Folio with your software manager"))?;
     let mut received_progress = false;
     let mut last_progress = Instant::now();
     loop {
@@ -417,35 +418,39 @@ mod tests {
             .read_line(&mut address)
             .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let service = zbus::blocking::connection::Builder::address(address.trim())
-            .unwrap()
-            .name(PORTAL)
-            .unwrap()
-            .serve_at(
-                OBJECT,
-                Portal {
-                    metadata: metadata.clone(),
-                    availability,
-                },
-            )
-            .unwrap()
-            .serve_at(
-                HANDLE,
-                Update {
-                    calls: calls.clone(),
-                    status,
-                    deny,
-                    cancel: cancel.clone(),
-                },
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-        let connection = zbus::blocking::connection::Builder::address(address.trim())
-            .unwrap()
-            .method_timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
+        let service = future::block_on(
+            zbus::connection::Builder::address(address.trim())
+                .unwrap()
+                .name(PORTAL)
+                .unwrap()
+                .serve_at(
+                    OBJECT,
+                    Portal {
+                        metadata: metadata.clone(),
+                        availability,
+                    },
+                )
+                .unwrap()
+                .serve_at(
+                    HANDLE,
+                    Update {
+                        calls: calls.clone(),
+                        status,
+                        deny,
+                        cancel: cancel.clone(),
+                    },
+                )
+                .unwrap()
+                .build(),
+        )
+        .unwrap();
+        let connection = future::block_on(
+            zbus::connection::Builder::address(address.trim())
+                .unwrap()
+                .method_timeout(Duration::from_secs(2))
+                .build(),
+        )
+        .unwrap();
         let mut progress = vec![];
         let result = download_on_connection(connection, "expected", &cancel, |p| progress.push(p))
             .and_then(|monitor| {

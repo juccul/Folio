@@ -262,6 +262,21 @@ impl Theme {
         }
     }
     pub fn new(settings: &Settings) -> Self {
+        thread_local! {
+            static CACHE: std::cell::RefCell<
+                Option<(bool, folio_app::appearance::Appearance, Theme)>,
+            > = const { std::cell::RefCell::new(None) };
+        }
+        if let Some(cached) = CACHE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|(dark, appearance, _)| {
+                    *dark == settings.dark && *appearance == settings.appearance
+                })
+                .map(|(_, _, theme)| *theme)
+        }) {
+            return cached;
+        }
         use ThemeToken::*;
         let resolve = |token| settings.appearance.color(settings.dark, token);
         let color = |token| resolve(token).rgb();
@@ -289,7 +304,7 @@ impl Theme {
         };
         let grid = mix(paper, foreground, 0.14);
         let dots = mix(paper, foreground, if settings.dark { 0.3 } else { 0.24 });
-        Self {
+        let theme = Self {
             bg: color(Background),
             surface: color(Card),
             popover: color(Popover),
@@ -316,7 +331,11 @@ impl Theme {
             dark: settings.dark,
             glass_opacity: settings.appearance.glass_opacity(),
             glass_blur: settings.appearance.glass_blur(),
-        }
+        };
+        CACHE.with(|c| {
+            *c.borrow_mut() = Some((settings.dark, settings.appearance.clone(), theme));
+        });
+        theme
     }
     /// Corner radius of cards and floating menus that contain controls, so
     /// the controls' corners stay concentric with theirs.

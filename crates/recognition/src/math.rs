@@ -219,8 +219,8 @@ impl MathModel {
             return Err(format!("Invalid math model dimensions: d_model={d}, nhead={nhead}"));
         }
         let hd = d / nhead;
-        let rope = RopeTable::new(hd, 2048);
-        let sin_pe = build_sinusoidal_pe(1024, d);
+        let rope = RopeTable::new(hd, 512);
+        let sin_pe = build_sinusoidal_pe(256, d);
         Ok(Self { frec, rope, sin_pe })
     }
 

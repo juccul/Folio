@@ -149,10 +149,117 @@ impl StrokeBuilder {
         })
     }
 }
+/// Reconstruct the finished path directly from `raw` and `style` into a
+/// reusable buffer `out`, matching `StrokeBuilder::push` + `finished_path`
+/// bit-for-bit without copying raw points into an intermediate `Vec`.
+pub fn derive_path_into(raw: &RawSamples, style: &PenStyle, out: &mut Vec<PathPoint>) {
+    out.clear();
+    if raw.is_empty() {
+        return;
+    }
+    let stabilization = style.stabilization.clamp(0., 0.9);
+    let gamma = style.pressure_gamma.clamp(0.2, 3.);
+    let unit_gamma = (gamma - 1.0).abs() < 1e-6;
+    let width_half = style.width.clamp(0.2, 80.) * 0.5;
+    let mut cached_p = f32::NAN;
+    let mut cached_pow = 0.0_f32;
+    let mut prev_raw: Option<StrokePoint> = None;
+    let mut filtered: Option<Point> = None;
+    let mut pressure = 0.5_f32;
+    let mut last_pos = Point::default();
+    for p in raw.iter() {
+        if !p.valid() {
+            continue;
+        }
+        let position = p.position();
+        last_pos = position;
+        let previous = filtered.unwrap_or(position);
+        let dt = prev_raw
+            .map(|v| p.timestamp.saturating_sub(v.timestamp).max(1) as f32)
+            .unwrap_or(8.);
+        let velocity = prev_raw
+            .map(|v| position.distance(v.position()) / dt)
+            .unwrap_or(0.);
+        let alpha = (1. - stabilization * 0.9 / (1. + velocity * 1.5)).clamp(0.12, 1.);
+        let cur = previous.lerp(position, alpha);
+        if prev_raw.is_none() {
+            pressure = p.pressure;
+        } else {
+            pressure += (p.pressure - pressure) * 0.65;
+        }
+        prev_raw = Some(p);
+        let cp = pressure.clamp(0., 1.);
+        let shaped_p = if unit_gamma {
+            cp
+        } else if cp == cached_p {
+            cached_pow
+        } else {
+            let v = cp.powf(gamma);
+            cached_p = cp;
+            cached_pow = v;
+            v
+        };
+        let factor = match style.tool {
+            InkTool::Ballpoint => 0.28 + 0.9 * shaped_p,
+            InkTool::Fountain => 0.16 + 1.45 * shaped_p,
+            InkTool::Pencil => 0.18 + shaped_p + (p.tilt_x.abs() + p.tilt_y.abs()) / 300.,
+            InkTool::Marker => 0.8 + 0.2 * shaped_p,
+            InkTool::Highlighter => 1.,
+        };
+        let r = (width_half * factor).max(0.1);
+        if let Some(last) = out.last().copied() {
+            let distance = last.position.distance(cur);
+            if distance < 0.12 {
+                if let Some(last) = out.last_mut() {
+                    last.radius = r;
+                }
+                filtered = Some(cur);
+                continue;
+            }
+            let steps = (distance / 1.8).ceil().clamp(1., 256.) as usize;
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                out.push(PathPoint {
+                    position: last.position.lerp(cur, t),
+                    radius: last.radius + (r - last.radius) * t,
+                });
+            }
+        } else {
+            out.push(PathPoint {
+                position: cur,
+                radius: r,
+            });
+        }
+        filtered = Some(cur);
+    }
+    if prev_raw.is_some()
+        && let Some(last) = out.last().copied()
+        && last_pos.distance(last.position) > 0.2
+    {
+        out.push(PathPoint {
+            position: last_pos,
+            ..last
+        });
+    }
+    if matches!(style.tool, InkTool::Fountain | InkTool::Pencil) && out.len() > 3 {
+        let n = out.len();
+        let taper = StrokeBuilder::TAPER.min(n / 2);
+        for i in 0..taper {
+            let factor = 0.35 + 0.65 * i as f32 / taper as f32;
+            out[i].radius *= factor;
+            out[n - 1 - i].radius *= factor;
+        }
+    }
+}
+
 fn radius(style: &PenStyle, pressure: f32, tx: f32, ty: f32) -> f32 {
-    let pressure = pressure
-        .clamp(0., 1.)
-        .powf(style.pressure_gamma.clamp(0.2, 3.));
+    let p = pressure.clamp(0., 1.);
+    let gamma = style.pressure_gamma.clamp(0.2, 3.);
+    let pressure = if (gamma - 1.0).abs() < 1e-6 {
+        p
+    } else {
+        p.powf(gamma)
+    };
     let factor = match style.tool {
         InkTool::Ballpoint => 0.28 + 0.9 * pressure,
         InkTool::Fountain => 0.16 + 1.45 * pressure,
@@ -163,14 +270,11 @@ fn radius(style: &PenStyle, pressure: f32, tx: f32, ty: f32) -> f32 {
     (style.width.clamp(0.2, 80.) * 0.5 * factor).max(0.1)
 }
 pub fn rebuild(stroke: &mut InkStroke) {
-    let mut builder = StrokeBuilder::new(stroke.style.clone());
-    for p in stroke.raw.iter() {
-        builder.push(p)
-    }
-    if builder.raw.is_empty() {
+    let mut finished = Vec::with_capacity(stroke.raw.len());
+    derive_path_into(&stroke.raw, &stroke.style, &mut finished);
+    if finished.is_empty() {
         return;
     }
-    let finished = builder.finished_path();
     if let Some(fragment) = &mut stroke.fragment_path {
         // Repeated cuts retain the whole original centerline. A long fragment
         // must not scan that centerline for every point during a width edit.
@@ -179,14 +283,30 @@ pub fn rebuild(stroke: &mut InkStroke) {
         if let Some(points) = &mut nearest {
             build_nearest_tree(points, 0);
         }
+        let mut prev_hint: Option<usize> = None;
         for point in fragment {
             if let Some(points) = &nearest {
-                point.radius = nearest_radius(points, point.position);
+                let hint = prev_hint.map(|h| {
+                    let mut best_i = h;
+                    let mut best_d2 = point.position.distance_squared(finished[h].position);
+                    for cand in [h.saturating_add(1), h.saturating_sub(1)] {
+                        if cand < finished.len() {
+                            let d2 = point.position.distance_squared(finished[cand].position);
+                            if d2 < best_d2 || (d2 == best_d2 && cand < best_i) {
+                                best_i = cand;
+                                best_d2 = d2;
+                            }
+                        }
+                    }
+                    (best_i, finished[best_i], best_d2)
+                });
+                let (matched_idx, matched_r) =
+                    nearest_radius_with_hint(points, point.position, hint);
+                prev_hint = Some(matched_idx);
+                point.radius = matched_r;
             } else if let Some(nearest) = finished.iter().min_by(|a, b| {
-                let da = (a.position.x - point.position.x).powi(2)
-                    + (a.position.y - point.position.y).powi(2);
-                let db = (b.position.x - point.position.x).powi(2)
-                    + (b.position.y - point.position.y).powi(2);
+                let da = a.position.distance_squared(point.position);
+                let db = b.position.distance_squared(point.position);
                 da.total_cmp(&db)
             }) {
                 point.radius = nearest.radius;
@@ -202,10 +322,13 @@ fn coordinate(p: Point, axis: usize) -> f32 {
     if axis == 0 { p.x } else { p.y }
 }
 
-/// A balanced, implicit 2-D tree. Median partitioning uses one allocation and
-/// bounds recursion to log2(samples), including traces that repeatedly retrace.
+const NEAREST_LEAF: usize = 16;
+
+/// A balanced, implicit 2-D tree with contiguous leaves of up to `NEAREST_LEAF`
+/// points. Median partitioning uses one allocation and bounds recursion to
+/// log2(samples), including traces that repeatedly retrace.
 fn build_nearest_tree(points: &mut [(usize, PathPoint)], axis: usize) {
-    if points.len() < 2 {
+    if points.len() <= NEAREST_LEAF {
         return;
     }
     let middle = points.len() / 2;
@@ -218,23 +341,37 @@ fn build_nearest_tree(points: &mut [(usize, PathPoint)], axis: usize) {
     build_nearest_tree(right, 1 - axis);
 }
 
+#[cfg(test)]
 fn nearest_radius(points: &[(usize, PathPoint)], position: Point) -> f32 {
+    nearest_radius_with_hint(points, position, None).1
+}
+
+fn nearest_radius_with_hint(
+    points: &[(usize, PathPoint)],
+    position: Point,
+    hint: Option<(usize, PathPoint, f32)>,
+) -> (usize, f32) {
     fn search(
         points: &[(usize, PathPoint)],
         position: Point,
         axis: usize,
         best: &mut (usize, PathPoint, f32),
     ) {
-        if points.is_empty() {
+        if points.len() <= NEAREST_LEAF {
+            for &(index, point) in points {
+                let dist2 = position.distance_squared(point.position);
+                if dist2 < best.2 || (dist2 == best.2 && index < best.0) {
+                    *best = (index, point, dist2);
+                }
+            }
             return;
         }
         let middle = points.len() / 2;
         let (index, point) = points[middle];
-        let distance = position.distance(point.position);
-        let comparison = distance.total_cmp(&best.2);
+        let dist2 = position.distance_squared(point.position);
         // Match min_by's first-input tie handling despite the tree's reordering.
-        if comparison.is_lt() || comparison.is_eq() && index < best.0 {
-            *best = (index, point, distance);
+        if dist2 < best.2 || (dist2 == best.2 && index < best.0) {
+            *best = (index, point, dist2);
         }
         let delta = coordinate(position, axis) - coordinate(point.position, axis);
         let (left, right) = (&points[..middle], &points[middle + 1..]);
@@ -244,14 +381,16 @@ fn nearest_radius(points: &[(usize, PathPoint)], position: Point) -> f32 {
             (right, left)
         };
         search(near, position, 1 - axis, best);
-        if delta.abs() <= best.2 {
+        if delta * delta <= best.2 {
             search(far, position, 1 - axis, best);
         }
     }
-    let (index, first) = points[0];
-    let mut best = (index, first, position.distance(first.position));
+    let mut best = hint.unwrap_or_else(|| {
+        let (index, first) = points[0];
+        (index, first, position.distance_squared(first.position))
+    });
     search(points, position, 0, &mut best);
-    best.1.radius
+    (best.0, best.1.radius)
 }
 /// Reusable scratch buffers for zero-allocation batch stroke outlining.
 #[derive(Default)]
@@ -309,32 +448,46 @@ pub fn visit_outline(
     render_samples_into(path, &mut scratch.keep, &mut scratch.pending, &mut scratch.samples);
     scratch.run.clear();
     let sample_count = scratch.samples.len();
+    let mut prev_len = 0.0_f32;
     for i in 0..sample_count {
         let p = scratch.samples[i];
-        if let Some(last) = scratch.run.last_mut()
-            && last.position.distance(p.position) < 1e-5
-        {
-            last.radius = last.radius.max(p.radius);
-            continue;
-        }
-        if scratch.run.len() >= 2 {
-            let a = scratch.run[scratch.run.len() - 2];
-            let b = scratch.run[scratch.run.len() - 1];
-            let incoming = a.position.distance(b.position);
-            let outgoing = b.position.distance(p.position);
-            let dot = ((b.position.x - a.position.x) * (p.position.x - b.position.x)
-                + (b.position.y - a.position.y) * (p.position.y - b.position.y))
-                / (incoming * outgoing);
-            let angle = dot.clamp(-1., 1.).acos();
-            let limit = (incoming.min(outgoing) / a.radius.max(b.radius).max(p.radius).max(0.1)
-                * 0.8)
-                .min(0.9);
-            if angle > limit || (p.radius - b.radius).abs() > outgoing * 0.5 {
-                round_outline_into(&scratch.run, &mut scratch.left, &mut scratch.contour);
-                on_contour(&scratch.contour);
-                scratch.run.clear();
-                scratch.run.push(b);
+        if let Some(last) = scratch.run.last_mut() {
+            let d2 = last.position.distance_squared(p.position);
+            if d2 < 1e-10 {
+                last.radius = last.radius.max(p.radius);
+                continue;
             }
+            let outgoing = d2.sqrt();
+            if scratch.run.len() >= 2 {
+                let a = scratch.run[scratch.run.len() - 2];
+                let b = scratch.run[scratch.run.len() - 1];
+                let incoming = prev_len;
+                let dot = ((b.position.x - a.position.x) * (p.position.x - b.position.x)
+                    + (b.position.y - a.position.y) * (p.position.y - b.position.y))
+                    / (incoming * outgoing);
+                let limit = (incoming.min(outgoing)
+                    / a.radius.max(b.radius).max(p.radius).max(0.1)
+                    * 0.8)
+                    .min(0.9);
+                // cos(limit) <= 1 - limit^2/2 + limit^4/24 on [0, 0.9]; fast-reject smooth turns
+                // without calling acos(), and fast-accept sharp turns where dot < cos(0.9).
+                let l2 = limit * limit;
+                let cos_upper = 1.0 - 0.5 * l2 + (l2 * l2) * (1.0 / 24.0);
+                let sharp = if dot >= cos_upper {
+                    false
+                } else if dot < 0.62160996 {
+                    true
+                } else {
+                    dot.clamp(-1., 1.).acos() > limit
+                };
+                if sharp || (p.radius - b.radius).abs() > outgoing * 0.5 {
+                    round_outline_into(&scratch.run, &mut scratch.left, &mut scratch.contour);
+                    on_contour(&scratch.contour);
+                    scratch.run.clear();
+                    scratch.run.push(b);
+                }
+            }
+            prev_len = outgoing;
         }
         scratch.run.push(p);
     }
@@ -382,21 +535,31 @@ fn render_samples_into(
             let dx = end.position.x - start.position.x;
             let dy = end.position.y - start.position.y;
             let length2 = dx * dx + dy * dy;
-            let mut worst = 0.;
+            let inv_length2 = if length2 < 1e-10 { 0. } else { 1. / length2 };
+            let dr_total = end.radius - start.radius;
+            let min_se_r = start.radius.min(end.radius);
+            let mut worst = 0.0_f32;
             let mut index = a;
             for (i, p) in path.iter().enumerate().take(b).skip(a + 1) {
-                let t = if length2 < 1e-10 {
+                let t = if inv_length2 == 0. {
                     0.
                 } else {
-                    ((p.position.x - start.position.x) * dx
+                    (((p.position.x - start.position.x) * dx
                         + (p.position.y - start.position.y) * dy)
-                        / length2
+                        * inv_length2)
+                        .clamp(0., 1.)
+                };
+                let tolerance = (p.radius.min(min_se_r) * 0.015).clamp(0.002, 0.03);
+                let ex = p.position.x - (start.position.x + dx * t);
+                let ey = p.position.y - (start.position.y + dy * t);
+                let dist2 = ex * ex + ey * ey;
+                let dr = (p.radius - (start.radius + dr_total * t)).abs();
+                // Reject without sqrt whenever dist + dr <= worst * tolerance.
+                let need = worst * tolerance - dr;
+                if need > 0. && dist2 <= need * need {
+                    continue;
                 }
-                .clamp(0., 1.);
-                let error = p.position.distance(start.position.lerp(end.position, t))
-                    + (p.radius - (start.radius + (end.radius - start.radius) * t)).abs();
-                let tolerance =
-                    (p.radius.min(start.radius).min(end.radius) * 0.015).clamp(0.002, 0.03);
+                let error = dist2.sqrt() + dr;
                 let relative = error / tolerance;
                 if relative > worst {
                     worst = relative;
@@ -426,10 +589,16 @@ fn push_semicircle_cap(center: Point, radius: f32, bx: f32, by: f32, out: &mut V
     }
 }
 
+#[inline]
 fn unit_direction(from: Point, to: Point) -> (f32, f32) {
     let dx = to.x - from.x;
     let dy = to.y - from.y;
-    let len = dx.hypot(dy);
+    let d2 = dx * dx + dy * dy;
+    let len = if d2.is_finite() && (d2 > 1e-30 || d2 == 0.) {
+        d2.sqrt()
+    } else {
+        dx.hypot(dy)
+    };
     if len < 1e-12 {
         (1., 0.)
     } else {
@@ -456,22 +625,23 @@ fn round_outline_into(path: &[PathPoint], left: &mut Vec<Point>, right: &mut Vec
     left.clear();
     right.reserve(path.len() * 2 + 32);
     left.reserve(path.len());
-    for (i, p) in path.iter().enumerate() {
-        let a = path[i.saturating_sub(1)].position;
-        let b = path[(i + 1).min(path.len() - 1)].position;
-        let length = a.distance(b).max(1e-5);
-        let n = Point::new(-(b.y - a.y) / length, (b.x - a.x) / length);
-        right.push(Point::new(
-            p.position.x - n.x * p.radius,
-            p.position.y - n.y * p.radius,
-        ));
-        left.push(Point::new(
-            p.position.x + n.x * p.radius,
-            p.position.y + n.y * p.radius,
-        ));
+    let n = path.len();
+    let push_pair = |p: PathPoint, a: Point, b: Point, right: &mut Vec<Point>, left: &mut Vec<Point>| {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let inv_len = 1.0 / (dx * dx + dy * dy).sqrt().max(1e-5);
+        let nx = -dy * inv_len * p.radius;
+        let ny = dx * inv_len * p.radius;
+        right.push(Point::new(p.position.x - nx, p.position.y - ny));
+        left.push(Point::new(p.position.x + nx, p.position.y + ny));
+    };
+    push_pair(path[0], path[0].position, path[1].position, right, left);
+    for w in path.windows(3) {
+        push_pair(w[1], w[0].position, w[2].position, right, left);
     }
-    let end = path[path.len() - 1];
-    let previous = path[path.len() - 2].position;
+    push_pair(path[n - 1], path[n - 2].position, path[n - 1].position, right, left);
+    let end = path[n - 1];
+    let previous = path[n - 2].position;
     let (ux, uy) = unit_direction(previous, end.position);
     push_semicircle_cap(end.position, end.radius, uy, -ux, right);
     right.extend(left.iter().rev().copied());
@@ -481,18 +651,16 @@ fn round_outline_into(path: &[PathPoint], left: &mut Vec<Point>, right: &mut Vec
     push_semicircle_cap(start.position, start.radius, -uy, ux, right);
     // Shift by a local origin in f64 to avoid catastrophic cancellation far from (0, 0).
     let origin = right[0];
-    let area = right
-        .iter()
-        .zip(right.iter().cycle().skip(1))
-        .take(right.len())
-        .map(|(a, b)| {
-            let ax = (a.x - origin.x) as f64;
-            let ay = (a.y - origin.y) as f64;
-            let bx = (b.x - origin.x) as f64;
-            let by = (b.y - origin.y) as f64;
-            ax * by - bx * ay
-        })
-        .sum::<f64>();
+    let ox = origin.x as f64;
+    let oy = origin.y as f64;
+    let mut area = 0.0_f64;
+    for w in right.windows(2) {
+        let ax = w[0].x as f64 - ox;
+        let ay = w[0].y as f64 - oy;
+        let bx = w[1].x as f64 - ox;
+        let by = w[1].y as f64 - oy;
+        area += ax * by - bx * ay;
+    }
     if area < 0. {
         right.reverse();
     }
@@ -505,6 +673,22 @@ pub fn circle(center: Point, r: f32, n: usize) -> Vec<Point> {
         })
         .collect()
 }
+#[inline]
+pub fn segment_distance_squared(p: Point, a: Point, b: Point) -> f32 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let d = dx * dx + dy * dy;
+    if d < 1e-8 {
+        return p.distance_squared(a);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / d).clamp(0., 1.);
+    let qx = a.x + dx * t;
+    let qy = a.y + dy * t;
+    let ex = p.x - qx;
+    let ey = p.y - qy;
+    ex * ex + ey * ey
+}
+#[inline]
 pub fn segment_distance(p: Point, a: Point, b: Point) -> f32 {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
@@ -631,24 +815,31 @@ pub fn hit_stroke(stroke: &InkStroke, p_doc: Point, radius: f32) -> bool {
 /// hull of its endpoint disks, including the disks' rounded caps.
 fn hit_tapered_point(p: Point, a: Point, b: Point, ra: f32, rb: f32, r: f32) -> bool {
     if ra == rb {
-        return segment_distance(p, a, b) <= r + ra;
+        let reach = r + ra;
+        return segment_distance_squared(p, a, b) <= reach * reach;
     }
     let dx = b.x as f64 - a.x as f64;
     let dy = b.y as f64 - a.y as f64;
-    let length = dx.hypot(dy);
+    let len2 = dx * dx + dy * dy;
+    let length = len2.sqrt();
     let change = rb as f64 - ra as f64;
     if length <= change.abs() {
         // The larger endpoint disk contains every intermediate disk.
         let (center, radius) = if ra >= rb { (a, ra) } else { (b, rb) };
-        return p.distance(center) <= r + radius;
+        let reach = r + radius;
+        return p.distance_squared(center) <= reach * reach;
     }
     let px = p.x as f64 - a.x as f64;
     let py = p.y as f64 - a.y as f64;
-    let along = (px * dx + py * dy) / length;
-    let perpendicular = (px * dy - py * dx).abs() / length;
-    let offset = change * perpendicular / (length * length - change * change).sqrt();
-    let t = ((along + offset) / length).clamp(0., 1.);
-    (px - dx * t).hypot(py - dy * t) <= r as f64 + ra as f64 + change * t
+    let inv_len = 1.0 / length;
+    let along = (px * dx + py * dy) * inv_len;
+    let perpendicular = (px * dy - py * dx).abs() * inv_len;
+    let offset = change * perpendicular / (len2 - change * change).sqrt();
+    let t = ((along + offset) * inv_len).clamp(0., 1.);
+    let ex = px - dx * t;
+    let ey = py - dy * t;
+    let reach = r as f64 + ra as f64 + change * t;
+    ex * ex + ey * ey <= reach * reach
 }
 pub fn swept_hit(stroke: &InkStroke, a_doc: Point, b_doc: Point, r_doc: f32) -> bool {
     let bounds = stroke.bounds();
@@ -675,15 +866,22 @@ pub fn swept_hit(stroke: &InkStroke, a_doc: Point, b_doc: Point, r_doc: f32) -> 
             let c = pair[0].position;
             let d = pair[1].position;
             let radius = pair[0].radius.max(pair[1].radius);
-            if !sweep_bounds.intersects(Rect::from_points([c, d]).expand(radius)) {
+            if sweep_bounds.min.x > c.x.max(d.x) + radius
+                || sweep_bounds.max.x < c.x.min(d.x) - radius
+                || sweep_bounds.min.y > c.y.max(d.y) + radius
+                || sweep_bounds.max.y < c.y.min(d.y) - radius
+            {
                 return false;
             }
             if pair[0].radius == pair[1].radius {
-                return segment_pair_distance(a, b, c, d) <= r + radius;
+                let reach = r + radius;
+                return segment_pair_distance_squared(a, b, c, d) <= reach * reach;
             }
+            let r0 = r + pair[0].radius;
+            let r1 = r + pair[1].radius;
             segments_cross(a, b, c, d)
-                || segment_distance(c, a, b) <= r + pair[0].radius
-                || segment_distance(d, a, b) <= r + pair[1].radius
+                || segment_distance_squared(c, a, b) <= r0 * r0
+                || segment_distance_squared(d, a, b) <= r1 * r1
                 || hit_tapered_point(a, c, d, pair[0].radius, pair[1].radius, r)
                 || hit_tapered_point(b, c, d, pair[0].radius, pair[1].radius, r)
         });
@@ -770,14 +968,21 @@ fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
         && opposite(cross(a, b, c), cross(a, b, d))
         && opposite(cross(c, d, a), cross(c, d, b))
 }
+#[inline]
+fn segment_pair_distance_squared(a: Point, b: Point, c: Point, d: Point) -> f32 {
+    if segments_cross(a, b, c, d) {
+        return 0.;
+    }
+    segment_distance_squared(a, c, d)
+        .min(segment_distance_squared(b, c, d))
+        .min(segment_distance_squared(c, a, b))
+        .min(segment_distance_squared(d, a, b))
+}
 fn segment_pair_distance(a: Point, b: Point, c: Point, d: Point) -> f32 {
     if segments_cross(a, b, c, d) {
         return 0.;
     }
-    segment_distance(a, c, d)
-        .min(segment_distance(b, c, d))
-        .min(segment_distance(c, a, b))
-        .min(segment_distance(d, a, b))
+    segment_pair_distance_squared(a, b, c, d).sqrt()
 }
 pub fn inside_polygon(p: Point, polygon: &[Point]) -> bool {
     if polygon.len() < 3 {

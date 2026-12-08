@@ -2,13 +2,14 @@
 mod download;
 #[cfg(target_os = "linux")]
 pub mod flatpak;
+mod http;
 pub mod manifest;
 mod windows;
 #[cfg(test)]
 mod worker_tests;
 
+use http::Client;
 use manifest::{Channel, Release};
-use reqwest::blocking::Client;
 use std::{
     fs,
     io::Read,
@@ -324,20 +325,16 @@ fn client() -> Result<Client, String> {
         .https_only(true)
         .user_agent(concat!("Folio/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
-        .tcp_keepalive(Some(Duration::from_secs(30)))
         .timeout(Duration::from_secs(60 * 60))
         .build()
-        .map_err(|e| e.to_string())
 }
 fn read_manifest(client: &Client, channel: &Channel) -> Result<Vec<u8>, String> {
     let response = client
         .get(channel.manifest_url())
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header("Cache-Control", "no-cache")
         .timeout(Duration::from_secs(30))
-        .send()
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
+        .send()?
+        .error_for_status()?;
     let mut bytes = Vec::new();
     response
         .take(65537)
@@ -407,11 +404,22 @@ fn worker(
     cancel: Arc<AtomicBool>,
     backend: Backend,
 ) -> Result<(), String> {
+    // Defer TLS root loading, HTTP client setup, and initial network check out
+    // of the cold launch critical path unless the user explicitly triggers one.
+    let mut pending_command = None;
+    match commands.recv_timeout(Duration::from_secs(8)) {
+        Ok(cmd) => pending_command = Some(cmd),
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let client = client()?;
     let channel = Channel::bundled();
     let fetch_channel = channel.clone();
     let fetch_client = client.clone();
-    worker_session(
+    worker_session_with_initial(
         commands,
         events,
         cancel,
@@ -422,15 +430,28 @@ fn worker(
             current: env!("CARGO_PKG_VERSION"),
         },
         client,
+        pending_command,
         || read_manifest(&fetch_client, &fetch_channel),
     )
 }
+#[cfg(test)]
 fn worker_session(
     commands: Receiver<Command>,
     events: EventSink,
     cancel: Arc<AtomicBool>,
     config: WorkerConfig,
     client: Client,
+    fetch_manifest: impl FnMut() -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    worker_session_with_initial(commands, events, cancel, config, client, None, fetch_manifest)
+}
+fn worker_session_with_initial(
+    commands: Receiver<Command>,
+    events: EventSink,
+    cancel: Arc<AtomicBool>,
+    config: WorkerConfig,
+    client: Client,
+    mut initial_command: Option<Command>,
     mut fetch_manifest: impl FnMut() -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
     let WorkerConfig {
@@ -450,21 +471,27 @@ fn worker_session(
         // referenced release may have been withdrawn since the last session.
     }
     let mut next_check = Instant::now();
+    let mut error_streak: u32 = 0;
     #[cfg(target_os = "linux")]
     let mut flatpak_ready = None;
     loop {
-        let command = match commands.try_recv() {
-            Ok(command) => command,
-            Err(mpsc::TryRecvError::Disconnected) => break,
-            Err(mpsc::TryRecvError::Empty) => {
-                if Instant::now() >= next_check {
-                    Command::Check
-                } else {
-                    match commands.recv_timeout(next_check.saturating_duration_since(Instant::now()))
-                    {
-                        Ok(command) => command,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => Command::Check,
+        let command = if let Some(cmd) = initial_command.take() {
+            cmd
+        } else {
+            match commands.try_recv() {
+                Ok(command) => command,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if Instant::now() >= next_check {
+                        Command::Check
+                    } else {
+                        match commands
+                            .recv_timeout(next_check.saturating_duration_since(Instant::now()))
+                        {
+                            Ok(command) => command,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => Command::Check,
+                        }
                     }
                 }
             }
@@ -478,7 +505,8 @@ fn worker_session(
                     .and_then(|bytes| manifest::verify(&bytes, &channel).map(|r| (bytes, r)))
                 {
                     Ok((bytes, candidate)) => {
-                        next_check = Instant::now() + Duration::from_secs(10 * 60);
+                        error_streak = 0;
+                        next_check = Instant::now() + Duration::from_secs(6 * 60 * 60);
                         let offer = match checked_offer(
                             current,
                             &candidate,
@@ -533,7 +561,13 @@ fn worker_session(
                         }
                     }
                     Err(error) => {
-                        next_check = Instant::now() + Duration::from_secs(5 * 60);
+                        let backoff_secs = match error_streak {
+                            0 => 15 * 60,
+                            1 => 60 * 60,
+                            _ => 6 * 60 * 60,
+                        };
+                        error_streak = error_streak.saturating_add(1);
+                        next_check = Instant::now() + Duration::from_secs(backoff_secs);
                         let _ = events.send(Event::CheckError(Some(format!(
                             "Could not check for updates: {error}"
                         ))));

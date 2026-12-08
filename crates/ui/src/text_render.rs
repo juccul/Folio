@@ -112,7 +112,7 @@ pub fn paint_label(label: &str, origin: Point<Pixels>, size: f32, color: u32, wi
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\" overflow=\"visible\"><text x=\"0\" y=\"{size}\" font-size=\"{size}\" fill=\"#{color:06x}\">{}</text></svg>",
             folio_export::escape(label)
         );
-        let tree = Arc::new(usvg::Tree::from_str(&svg, &folio_export::system_svg_options()).ok()?);
+        let tree = Arc::new(usvg::Tree::from_str(&svg, &folio_export::label_svg_options(label)).ok()?);
         if cache.len() >= 64 {
             cache.clear();
         }

@@ -414,7 +414,7 @@ fn paint_ink_gpu(
     for pair in points.windows(2) {
         let width = (pair[0].radius + pair[1].radius) * scale;
         match lines.last_mut() {
-            Some((line, w)) if (*w - width).abs() <= 0.02 * w.max(0.5) => line.push(at(&pair[1])),
+            Some((line, w)) if (*w - width).abs() <= 0.045 * w.max(0.5) => line.push(at(&pair[1])),
             _ => lines.push((vec![at(&pair[0]), at(&pair[1])], width)),
         }
     }
@@ -784,11 +784,13 @@ impl Painter {
             let full_asset = pdf.preview_asset.as_ref().and_then(|asset| {
                 controller
                     .asset_path(asset)
-                    .filter(|p| p.is_file())
+                    .filter(|p| self.backgrounds.contains_key(asset) || p.is_file())
                     .map(|p| (asset, p))
             });
-            let scroll_asset = Controller::pdf_scroll_preview_asset(&pdf)
-                .filter(|asset| controller.asset_path(asset).is_some_and(|p| p.is_file()));
+            let scroll_asset = Controller::pdf_scroll_preview_asset(&pdf).filter(|asset| {
+                self.backgrounds.contains_key(asset)
+                    || controller.asset_path(asset).is_some_and(|p| p.is_file())
+            });
 
             let mut full_ready = false;
             if visible_page && let Some((asset, path)) = &full_asset {
@@ -1714,16 +1716,23 @@ impl Painter {
                     theme.desk()
                 };
                 let (ring, halo) = super::theme::cursor_colors(background);
-                let circle = folio_ink::circle(center, r, 32)
-                    .into_iter()
-                    .chain(std::iter::once(DocPoint::new(center.x + r, center.y)))
-                    .collect::<Vec<_>>();
-                if let Some(path) = line_path(&circle, 3., false) {
-                    window.paint_path(path, alpha(halo, 0.7));
-                }
-                if let Some(path) = line_path(&circle, 1., false) {
-                    window.paint_path(path, rgb(ring));
-                }
+                let paint_ring = |window: &mut Window, radius: f32, thickness: f32, color: Rgba| {
+                    let outer = (radius + thickness * 0.5).max(thickness);
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(center.x - outer), px(center.y - outer)),
+                            size(px(outer * 2.), px(outer * 2.)),
+                        ),
+                        corner_radii: Corners::all(px(outer)),
+                        background: transparent_black(),
+                        border_widths: Edges::all(px(thickness)),
+                        border_color: color,
+                        border_style: BorderStyle::Solid,
+                        gradient: None,
+                    });
+                };
+                paint_ring(window, r, 3., alpha(halo, 0.7));
+                paint_ring(window, r, 1., rgb(ring));
             }
         });
         if deferred {
@@ -2309,7 +2318,7 @@ fn dot_tile_spec(
     ))
 }
 
-/// Rasterize one repeating `cells × cells` dot tile in straight BGRA. Every
+/// Rasterize one repeating `cells × cells` dot tile in straight RGBA. Every
 /// pixel carries the dot RGB so GPU bilinear sampling interpolates only alpha
 /// without dark fringes on light or dark paper.
 fn raster_dot_tile(key: DotTileKey) -> Option<Arc<RenderImage>> {
@@ -2317,16 +2326,18 @@ fn raster_dot_tile(key: DotTileKey) -> Option<Arc<RenderImage>> {
     let r = ((key.color >> 16) & 0xff) as u8;
     let g = ((key.color >> 8) & 0xff) as u8;
     let b = (key.color & 0xff) as u8;
-    let mut bgra = vec![0u8; side * side * 4];
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        pixel[0] = b;
+    let mut rgba = vec![0u8; side * side * 4];
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel[0] = r;
         pixel[1] = g;
-        pixel[2] = r;
+        pixel[2] = b;
     }
     let cell_px = key.tile_px as f32 / key.cells as f32;
     let radius = key.radius_tenths as f32 / 10.;
     let pad = (radius + 1.).ceil() as i32;
     let max_coord = key.tile_px as i32 - 1;
+    let outer = radius + 0.5;
+    let outer2 = outer * outer;
     for cy in 0..key.cells {
         let cy_px = (cy as f32 + 0.5) * cell_px;
         let y0 = (cy_px.floor() as i32 - pad).max(0);
@@ -2337,20 +2348,25 @@ fn raster_dot_tile(key: DotTileKey) -> Option<Arc<RenderImage>> {
             let x1 = (cx_px.ceil() as i32 + pad).min(max_coord);
             for iy in y0..=y1 {
                 let dy = iy as f32 + 0.5 - cy_px;
+                let dy2 = dy * dy;
                 let row = iy as usize * side;
                 for ix in x0..=x1 {
                     let dx = ix as f32 + 0.5 - cx_px;
-                    let cov = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
+                    let d2 = dx * dx + dy2;
+                    if d2 >= outer2 {
+                        continue;
+                    }
+                    let cov = (outer - d2.sqrt()).clamp(0., 1.);
                     let a = (cov * 255.).round() as u8;
                     if a > 0 {
                         let idx = (row + ix as usize) * 4 + 3;
-                        bgra[idx] = bgra[idx].max(a);
+                        rgba[idx] = rgba[idx].max(a);
                     }
                 }
             }
         }
     }
-    RenderImage::from_ephemeral_bgra(key.tile_px, key.tile_px, bgra).map(Arc::new)
+    RenderImage::from_rgba_owned(key.tile_px, key.tile_px, rgba).map(Arc::new)
 }
 
 /// Document-space tile rectangles covering `clip` such that every cell center
@@ -2427,6 +2443,7 @@ fn visit_pixel_rectangles(rect: Rect, color: Rgba, scale: f32, mut emit: impl Fn
     }
 }
 
+#[cfg(test)]
 fn pixel_rectangles(rect: Rect, color: Rgba, scale: f32, rectangles: &mut Vec<(Rect, Rgba)>) {
     visit_pixel_rectangles(rect, color, scale, |bounds, color| {
         rectangles.push((bounds, color));
@@ -2498,14 +2515,28 @@ fn paper_rectangles(key: &PaperKey, scale: f32) -> Option<Vec<(Rect, Rgba)>> {
         return Some(rectangles);
     }
     let clip = paper_clip(key.page, key.visible);
+    let base_color = rgb(key.canvas.grid);
     for [a, b] in paper_lines(key.paper, key.page, clip, paper_spacing(key.world.scale())) {
         let (a, b) = (key.world.apply(a), key.world.apply(b));
-        let rect = if a.y == b.y {
-            Rect::new(a.x, a.y - 0.5, b.x - a.x, 1.)
+        if a.y == b.y {
+            let width = b.x - a.x;
+            if width > 0. {
+                for (y0, y1, y_alpha) in pixel_bands(a.y - 0.5, a.y + 0.5, scale) {
+                    let mut color = base_color;
+                    color.a *= y_alpha;
+                    rectangles.push((Rect::new(a.x, y0, width, y1 - y0), color));
+                }
+            }
         } else {
-            Rect::new(a.x - 0.5, a.y, 1., b.y - a.y)
-        };
-        pixel_rectangles(rect, rgb(key.canvas.grid), scale, &mut rectangles);
+            let height = b.y - a.y;
+            if height > 0. {
+                for (x0, x1, x_alpha) in pixel_bands(a.x - 0.5, a.x + 0.5, scale) {
+                    let mut color = base_color;
+                    color.a *= x_alpha;
+                    rectangles.push((Rect::new(x0, a.y, x1 - x0, height), color));
+                }
+            }
+        }
     }
     Some(rectangles)
 }

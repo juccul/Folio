@@ -2,6 +2,9 @@
 mod build_linux;
 // Allow linking against installed runtime libraries in minimal Linux environments.
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_linux.rs");
+    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packaging/windows/folio.ico");
@@ -21,10 +24,8 @@ fn main() {
             ",",
             env!("CARGO_PKG_VERSION_PATCH")
         );
-        std::fs::write(
-            &resource,
-            format!(
-                r#"
+        let rc = format!(
+            r#"
 1 ICON "{icon}"
 1 24 "{manifest}"
 1 VERSIONINFO
@@ -48,9 +49,10 @@ BEGIN
   END
 END
 "#
-            ),
-        )
-        .unwrap();
+        );
+        if std::fs::read_to_string(&resource).ok().as_deref() != Some(rc.as_str()) {
+            std::fs::write(&resource, rc).unwrap();
+        }
         embed_resource::compile(&resource, embed_resource::NONE)
             .manifest_required()
             .unwrap();

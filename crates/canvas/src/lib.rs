@@ -1,6 +1,67 @@
 //! Viewport geometry and spatial indexing; no GPUI dependency.
 use folio_document::*;
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
+};
+
+/// Fast non-cryptographic hasher for internal spatial-grid keys (`u64` cells and
+/// random v4 UUIDs). Zero external crate dependency.
+#[derive(Default)]
+struct FxHasher(u64);
+impl FxHasher {
+    const K: u64 = 0x517cc1b727220a95;
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            self.add(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= (b as u64) << (i * 8);
+            }
+            self.add(tail);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add(i as u32 as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
+#[inline]
+fn cell_key(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub zoom: f32,
@@ -303,14 +364,20 @@ pub fn clamp_infinite(
 /// unbounded allocation.
 #[derive(Default)]
 pub struct SpatialIndex {
-    cells: HashMap<(i32, i32), Vec<u32>>,
+    cells: FxHashMap<u64, Vec<u32>>,
     cell_references: usize,
     oversize: Vec<u32>,
     entries: Vec<Option<(Id, Rect)>>,
-    slots: HashMap<Id, u32>,
+    slots: FxHashMap<Id, u32>,
     free_slots: Vec<u32>,
-    sources: HashMap<Id, Vec<Id>>,
-    hidden: HashMap<Id, usize>,
+    sources: FxHashMap<Id, Vec<Id>>,
+    hidden: FxHashMap<Id, usize>,
+    /// Objects whose bounds were explicitly overridden via `insert()` after
+    /// `rebuild()`, so bulk `update()` only checks those rather than scanning
+    /// every object on the page.
+    custom_bounds: FxHashSet<Id>,
+    /// Generation-stamped O(1) slot deduplication buffer for multi-cell queries.
+    seen: RefCell<(u32, Vec<u32>)>,
     generation: u64,
 }
 impl SpatialIndex {
@@ -350,6 +417,7 @@ impl SpatialIndex {
         }
     }
     pub fn remove(&mut self, id: Id) {
+        self.custom_bounds.remove(&id);
         if let Some(slot) = self.slots.remove(&id)
             && let Some((_, r)) = self.entries[slot as usize].take()
         {
@@ -359,13 +427,14 @@ impl SpatialIndex {
             if Self::bounded((x0, y0, x1, y1)) {
                 for x in x0..=x1 {
                     for y in y0..=y1 {
-                        if let Some(ids) = self.cells.get_mut(&(x, y)) {
+                        let key = cell_key(x, y);
+                        if let Some(ids) = self.cells.get_mut(&key) {
                             if let Some(pos) = ids.iter().position(|&v| v == slot) {
                                 ids.swap_remove(pos);
                                 self.cell_references -= 1;
                             }
                             if ids.is_empty() {
-                                self.cells.remove(&(x, y));
+                                self.cells.remove(&key);
                             }
                         }
                     }
@@ -376,6 +445,12 @@ impl SpatialIndex {
         }
     }
     pub fn insert(&mut self, id: Id, r: Rect) {
+        self.insert_inner(id, r, true);
+    }
+    fn insert_inner(&mut self, id: Id, r: Rect, mark_custom: bool) {
+        if mark_custom {
+            self.custom_bounds.insert(id);
+        }
         if let Some(&slot) = self.slots.get(&id)
             && let Some((_, old)) = self.entries[slot as usize]
         {
@@ -398,6 +473,9 @@ impl SpatialIndex {
         if !Self::valid(r) {
             return;
         }
+        if mark_custom {
+            self.custom_bounds.insert(id);
+        }
         self.generation = self.generation.wrapping_add(1);
         let slot = if let Some(slot) = self.free_slots.pop() {
             self.entries[slot as usize] = Some((id, r));
@@ -415,13 +493,24 @@ impl SpatialIndex {
         }
         for x in x0..=x1 {
             for y in y0..=y1 {
-                self.cells.entry((x, y)).or_default().push(slot);
+                self.cells.entry(cell_key(x, y)).or_default().push(slot);
                 self.cell_references += 1;
             }
         }
     }
     pub fn rebuild(&mut self, page: &Page) {
-        self.cells.clear();
+        self.rebuild_inner(page, true);
+    }
+    fn rebuild_inner(&mut self, page: &Page, shrink: bool) {
+        if shrink {
+            self.cells.clear();
+        } else {
+            // Retain existing cell buckets during bulk edits so delete/undo cycles
+            // reuse already-allocated bucket Vecs instead of freeing/reallocating.
+            for bucket in self.cells.values_mut() {
+                bucket.clear();
+            }
+        }
         self.cell_references = 0;
         self.oversize.clear();
         self.entries.clear();
@@ -429,28 +518,24 @@ impl SpatialIndex {
         self.free_slots.clear();
         self.sources.clear();
         self.hidden.clear();
+        self.custom_bounds.clear();
         self.generation = self.generation.wrapping_add(1);
-        for object in page.objects.values() {
-            let sources = Self::source_ids(object);
+        let obj_count = page.objects.len();
+        self.entries.reserve(obj_count);
+        self.slots.reserve(obj_count);
+        for o in page.objects.values() {
+            let sources = Self::source_ids(o);
             if !sources.is_empty() {
-                self.sources.insert(object.id(), sources.to_vec());
+                self.sources.insert(o.id(), sources.to_vec());
                 for id in sources {
                     *self.hidden.entry(*id).or_default() += 1;
                 }
-            }
-        }
-        let visible_estimate = page.objects.len().saturating_sub(self.hidden.len());
-        self.entries.reserve(visible_estimate);
-        self.slots.reserve(visible_estimate);
-        for o in page.objects.values() {
-            let id = o.id();
-            if self.hidden.contains_key(&id) {
-                continue;
             }
             let r = o.bounds();
             if !Self::valid(r) {
                 continue;
             }
+            let id = o.id();
             let slot = u32::try_from(self.entries.len()).expect("spatial index exceeds u32::MAX");
             self.entries.push(Some((id, r)));
             self.slots.insert(id, slot);
@@ -460,19 +545,29 @@ impl SpatialIndex {
             } else {
                 for x in x0..=x1 {
                     for y in y0..=y1 {
-                        self.cells.entry((x, y)).or_default().push(slot);
+                        self.cells.entry(cell_key(x, y)).or_default().push(slot);
                         self.cell_references += 1;
                     }
                 }
             }
         }
-        self.entries.shrink_to_fit();
-        self.slots.shrink_to_fit();
-        self.free_slots.shrink_to_fit();
-        self.oversize.shrink_to_fit();
-        self.cells.shrink_to_fit();
-        for bucket in self.cells.values_mut() {
-            bucket.shrink_to_fit();
+        if !self.hidden.is_empty() {
+            let hidden_ids: Vec<Id> = self.hidden.keys().copied().collect();
+            for id in hidden_ids {
+                self.remove(id);
+            }
+        }
+        if !shrink {
+            self.cells.retain(|_, b| !b.is_empty());
+        } else {
+            self.entries.shrink_to_fit();
+            self.slots.shrink_to_fit();
+            self.free_slots.shrink_to_fit();
+            self.oversize.shrink_to_fit();
+            self.cells.shrink_to_fit();
+            for bucket in self.cells.values_mut() {
+                bucket.shrink_to_fit();
+            }
         }
     }
     /// Touch only changed objects and their derived-object sources.
@@ -492,7 +587,7 @@ impl SpatialIndex {
                 Change::Object { page: p, id, .. } if *p == page.id => Some(*id),
                 _ => None,
             })
-            .collect::<HashSet<_>>();
+            .collect::<FxHashSet<_>>();
         if changed.is_empty() {
             return;
         }
@@ -500,19 +595,28 @@ impl SpatialIndex {
         // for every removed/moved object. Rebuild once when a substantial part
         // of the page changes, while retaining incremental work for small edits.
         if changed.len() > 64 && changed.len() > self.slots.len() / 4 {
-            // Rendered text can extend beyond its nominal frame. Keep those
-            // measured bounds for unchanged objects when taking this shortcut.
-            let retained = self
-                .entries
-                .iter()
-                .flatten()
-                .filter(|(id, _)| !changed.contains(id))
-                .copied()
-                .collect::<Vec<_>>();
-            self.rebuild(page);
+            // Rendered objects (such as text) can extend beyond their nominal
+            // frame. Keep any custom measured bounds that differ from nominal.
+            let retained: Vec<(Id, Rect)> = if self.custom_bounds.is_empty() {
+                Vec::new()
+            } else {
+                self.custom_bounds
+                    .iter()
+                    .filter(|id| !changed.contains(id))
+                    .filter_map(|id| {
+                        let &slot = self.slots.get(id)?;
+                        let (_, bounds) = self.entries[slot as usize]?;
+                        page.objects
+                            .get(id)
+                            .filter(|o| o.bounds() != bounds)
+                            .map(|_| (*id, bounds))
+                    })
+                    .collect()
+            };
+            self.rebuild_inner(page, false);
             for (id, bounds) in retained {
                 if self.slots.contains_key(&id) {
-                    self.insert(id, bounds);
+                    self.insert_inner(id, bounds, true);
                 }
             }
             return;
@@ -547,7 +651,7 @@ impl SpatialIndex {
             if !self.hidden.contains_key(&id)
                 && let Some(object) = page.objects.get(&id)
             {
-                self.insert(id, object.bounds());
+                self.insert_inner(id, object.bounds(), false);
             } else {
                 self.remove(id);
             }
@@ -578,7 +682,7 @@ impl SpatialIndex {
         if self.cell_references.saturating_add(self.oversize.len()) > budget {
             for x in x0..=x1 {
                 for y in y0..=y1 {
-                    if let Some(slots) = self.cells.get(&(x, y)) {
+                    if let Some(slots) = self.cells.get(&cell_key(x, y)) {
                         candidates = candidates.saturating_add(slots.len());
                         if candidates > budget {
                             // For dense multi-cell objects, inspecting each object's
@@ -590,14 +694,42 @@ impl SpatialIndex {
                 }
             }
         }
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                if let Some(slots) = self.cells.get(&(x, y)) {
-                    for &slot in slots {
-                        if let Some((id, bounds)) = self.entries[slot as usize]
-                            && bounds.intersects(r)
-                        {
-                            out.insert(id);
+        if x0 == x1 && y0 == y1 {
+            if let Some(slots) = self.cells.get(&cell_key(x0, y0)) {
+                for &slot in slots {
+                    if let Some((id, bounds)) = self.entries[slot as usize]
+                        && bounds.intersects(r)
+                    {
+                        out.insert(id);
+                    }
+                }
+            }
+        } else {
+            let mut seen_guard = self.seen.borrow_mut();
+            let (stamp, marks) = &mut *seen_guard;
+            *stamp = stamp.wrapping_add(1);
+            if *stamp == 0 {
+                marks.fill(0);
+                *stamp = 1;
+            }
+            if marks.len() < self.entries.len() {
+                marks.resize(self.entries.len(), 0);
+            }
+            let current_stamp = *stamp;
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    if let Some(slots) = self.cells.get(&cell_key(x, y)) {
+                        for &slot in slots {
+                            let idx = slot as usize;
+                            if marks[idx] == current_stamp {
+                                continue;
+                            }
+                            marks[idx] = current_stamp;
+                            if let Some((id, bounds)) = self.entries[idx]
+                                && bounds.intersects(r)
+                            {
+                                out.insert(id);
+                            }
                         }
                     }
                 }
@@ -612,6 +744,20 @@ impl SpatialIndex {
         }
     }
     fn query_bounds(&self, r: Rect, out: &mut HashSet<Id>) {
+        // Pre-reserve when dense fallback is triggered so large results avoid
+        // repeated HashSet reallocations and rehashes.
+        if out.capacity() < self.slots.len() {
+            let mut hits = 0usize;
+            for &(_, bounds) in self.entries.iter().flatten() {
+                if bounds.intersects(r) {
+                    hits += 1;
+                }
+            }
+            if hits == 0 {
+                return;
+            }
+            out.reserve(hits);
+        }
         for &(id, bounds) in self.entries.iter().flatten() {
             if bounds.intersects(r) {
                 out.insert(id);

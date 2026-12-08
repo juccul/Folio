@@ -571,15 +571,34 @@ fn process(job: Job, reader: &mut Option<ReaderCache>) -> Result<Finished, Strin
                 let width = pixmap.width();
                 let height = pixmap.height();
                 let mut bgra = pixmap.take();
-                for p in bgra.as_chunks_mut::<4>().0 {
-                    let a = p[3] as u32;
-                    for c in p.iter_mut().take(3) {
-                        *c = (*c as u32 * 255 + a / 2)
-                            .checked_div(a)
-                            .unwrap_or(0)
-                            .min(255) as u8;
+                // Fixed-point reciprocal table for unpremultiplying (c * 255 + a / 2) / a
+                // without integer division per channel.
+                const UNPREMUL_RECIP: [u32; 256] = {
+                    let mut table = [0u32; 256];
+                    let mut a = 1u32;
+                    while a < 256 {
+                        table[a as usize] = ((255u32 << 16) + a / 2) / a;
+                        a += 1;
                     }
-                    p.swap(0, 2);
+                    table
+                };
+                for p in bgra.as_chunks_mut::<4>().0 {
+                    let a = p[3];
+                    if a == 0 {
+                        p[0] = 0;
+                        p[1] = 0;
+                        p[2] = 0;
+                    } else if a == 255 {
+                        p.swap(0, 2);
+                    } else {
+                        let recip = UNPREMUL_RECIP[a as usize];
+                        let r = (((p[0] as u32 * recip + 0x8000) >> 16).min(255)) as u8;
+                        let g = (((p[1] as u32 * recip + 0x8000) >> 16).min(255)) as u8;
+                        let b = (((p[2] as u32 * recip + 0x8000) >> 16).min(255)) as u8;
+                        p[0] = b;
+                        p[1] = g;
+                        p[2] = r;
+                    }
                 }
                 Finished::Preview {
                     pixels_budget,
@@ -702,7 +721,36 @@ fn process(job: Job, reader: &mut Option<ReaderCache>) -> Result<Finished, Strin
                     return Err("Supported images: PNG, JPEG, WebP".into());
                 }
                 let id = Id::new_v4();
-                let target = folio_platform::copy_asset(&path, &assets, &id.to_string(), &ext)?;
+                // Content-addressed asset naming deduplicates repeated image imports/pastes.
+                let stem = {
+                    use sha2::{Digest, Sha256};
+                    use std::io::Read;
+                    let mut file = std::fs::File::open(&path)?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    let digest = hasher.finalize();
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let mut out = String::with_capacity(36);
+                    out.push_str("img-");
+                    for &b in &digest[..16] {
+                        out.push(HEX[(b >> 4) as usize] as char);
+                        out.push(HEX[(b & 0xf) as usize] as char);
+                    }
+                    out
+                };
+                let existing = assets.join(format!("{stem}.{ext}"));
+                let target = if existing.is_file() {
+                    existing
+                } else {
+                    folio_platform::copy_asset(&path, &assets, &stem, &ext)?
+                };
                 let placed = placed_image_size(size.0, size.1);
                 Finished::Image {
                     note,

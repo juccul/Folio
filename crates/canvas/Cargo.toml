@@ -6,8 +6,8 @@ license.workspace = true
 
 [dependencies]
 folio-document = { path = "../document" }
-folio-ink = { path = "../ink" }
 
 [dev-dependencies]
+folio-ink = { path = "../ink" }
 folio-shapes = { path = "../shapes" }
 folio-gestures = { path = "../gestures" }

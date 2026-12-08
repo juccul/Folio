@@ -162,6 +162,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let open_editor = titlebar_smoke || new_note || open_note.is_some() || !files.is_empty();
+    let skip_initial_load = new_note || titlebar_smoke || !files.is_empty();
     // Opening the library (integrity check, settings, first document) and
     // the window's GPU setup are independent; overlap them.
     let library = {
@@ -178,12 +179,17 @@ fn main() -> anyhow::Result<()> {
                     data_dir.display()
                 ))
             } else {
-                Controller::open_for_ui(data_dir, open_editor)
+                Controller::open_for_ui_target(data_dir, open_editor, skip_initial_load, open_note)
             }
         })?
     };
     mark("before_platform");
-    rune::prewarm_gpu();
+    if !headless {
+        #[cfg(target_os = "macos")]
+        rune::prewarm_gpu();
+        #[cfg(not(target_os = "macos"))]
+        rune::warm_gpu(Default::default());
+    }
     mark("platform_ready");
     let result = library
         .join()
@@ -203,7 +209,9 @@ fn main() -> anyhow::Result<()> {
         if !controller.notes.iter().any(|n| n.id == id) {
             anyhow::bail!("Document not found: {id}");
         }
-        controller.switch_note(id);
+        if controller.active != id {
+            controller.switch_note(id);
+        }
     }
     if titlebar_smoke {
         println!(
@@ -242,6 +250,16 @@ fn main() -> anyhow::Result<()> {
 /// another process holds the library lock but is not answering yet (starting
 /// or exiting), keep retrying briefly instead of opening a broken window.
 fn activate_running_instance(data_dir: &std::path::Path) -> bool {
+    // Fast path for cold launch: if the directory does not exist or we can
+    // acquire its lock immediately, no other instance is running.
+    if !data_dir.is_dir() {
+        return false;
+    }
+    match folio_platform::lock_data_dir(data_dir) {
+        Ok(_lock) => return false,
+        Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return false,
+        Err(_) => {}
+    }
     let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
         .into_iter()
         .find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()));

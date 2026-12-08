@@ -6,7 +6,7 @@ license = "MIT"
 description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF codecs, and OS app icon rasterization for Rune."
 
 [features]
-default = ["svg"]
+default = []
 svg = ["dep:resvg"]
 avif = ["dep:avif-decode"]
 
@@ -18,7 +18,7 @@ rune-core = { git = "https://github.com/anomalyco/rune", rev = "dd672fc8257a1bfb
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 avif-decode = { version = "3", optional = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

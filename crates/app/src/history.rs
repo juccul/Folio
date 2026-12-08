@@ -213,9 +213,14 @@ impl Controller {
             .values()
             .filter(|s| !self.provisional_imports.contains(&s.document.metadata.id))
             .map(|s| {
-                let mut delta = Delta::full(&s.document);
-                delta.journal = vec![JournalEvent::Replace(s.history.clone())];
-                delta
+                let id = s.document.metadata.id;
+                if self.dirty_notes.contains(&id) || s.history_needs_save {
+                    let mut delta = Delta::full(&s.document);
+                    delta.journal = vec![JournalEvent::Replace(s.history.clone())];
+                    delta
+                } else {
+                    Delta::metadata_only(&s.document)
+                }
             })
             .collect::<Vec<_>>();
         for delta in documents {

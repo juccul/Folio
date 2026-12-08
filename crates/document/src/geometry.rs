@@ -7,12 +7,28 @@ pub struct Point {
     pub y: f32,
 }
 impl Point {
+    #[inline]
     pub fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
-    pub fn distance(self, other: Self) -> f32 {
-        (self.x - other.x).hypot(self.y - other.y)
+    #[inline]
+    pub fn distance_squared(self, other: Self) -> f32 {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        dx * dx + dy * dy
     }
+    #[inline]
+    pub fn distance(self, other: Self) -> f32 {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        let d2 = dx * dx + dy * dy;
+        if d2.is_finite() && (d2 > 1e-30 || d2 == 0.) {
+            d2.sqrt()
+        } else {
+            dx.hypot(dy)
+        }
+    }
+    #[inline]
     pub fn lerp(self, other: Self, t: f32) -> Self {
         Self::new(
             self.x + (other.x - self.x) * t,
@@ -26,12 +42,14 @@ pub struct Rect {
     pub max: Point,
 }
 impl Rect {
+    #[inline]
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self {
             min: Point::new(x, y),
             max: Point::new(x + w, y + h),
         }
     }
+    #[inline]
     pub fn from_points(points: impl IntoIterator<Item = Point>) -> Self {
         let mut p = points.into_iter();
         let Some(first) = p.next() else {
@@ -49,34 +67,42 @@ impl Rect {
         }
         r
     }
+    #[inline]
     pub fn width(self) -> f32 {
         self.max.x - self.min.x
     }
+    #[inline]
     pub fn height(self) -> f32 {
         self.max.y - self.min.y
     }
+    #[inline]
     pub fn center(self) -> Point {
         self.min.lerp(self.max, 0.5)
     }
+    #[inline]
     pub fn expand(self, n: f32) -> Self {
-        Self::new(
-            self.min.x - n,
-            self.min.y - n,
-            self.width() + 2. * n,
-            self.height() + 2. * n,
-        )
+        Self {
+            min: Point::new(self.min.x - n, self.min.y - n),
+            max: Point::new(self.max.x + n, self.max.y + n),
+        }
     }
+    #[inline]
     pub fn contains(self, p: Point) -> bool {
         p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y
     }
+    #[inline]
     pub fn intersects(self, b: Self) -> bool {
         self.min.x <= b.max.x
             && self.max.x >= b.min.x
             && self.min.y <= b.max.y
             && self.max.y >= b.min.y
     }
+    #[inline]
     pub fn union(self, b: Self) -> Self {
-        Self::from_points([self.min, self.max, b.min, b.max])
+        Self {
+            min: Point::new(self.min.x.min(b.min.x), self.min.y.min(b.min.y)),
+            max: Point::new(self.max.x.max(b.max.x), self.max.y.max(b.max.y)),
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

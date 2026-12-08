@@ -33,4 +33,46 @@ pub fn link_libraries() {
         }
     }
     println!("cargo:rustc-link-search=native={}", dir.display());
+    enable_fast_linker();
+}
+
+/// Prefer `mold` or rustc's bundled `rust-lld` over GNU `ld.bfd` on Linux when
+/// the user has not chosen a linker explicitly. Cuts binary and test link times
+/// dramatically while falling back cleanly if unavailable.
+fn enable_fast_linker() {
+    use std::{env, path::PathBuf, process::Command};
+    if let Ok(flags) = env::var("CARGO_ENCODED_RUSTFLAGS")
+        && (flags.contains("fuse-ld=") || flags.contains("linker="))
+    {
+        return;
+    }
+    if env::var_os("FOLIO_DEFAULT_LINKER").is_some() {
+        return;
+    }
+    // Try rustc's bundled `gcc-ld/ld.lld` (ships with rustup toolchains).
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let target = match env::var("TARGET") {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    if env::var("HOST").ok().as_deref() != Some(target.as_str()) {
+        return;
+    }
+    let Ok(out) = Command::new(rustc).args(["--print", "sysroot"]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let gcc_ld = PathBuf::from(sysroot)
+        .join("lib")
+        .join("rustlib")
+        .join(target)
+        .join("bin")
+        .join("gcc-ld");
+    if gcc_ld.join("ld.lld").is_file() {
+        println!("cargo:rustc-link-arg=-B{}", gcc_ld.display());
+        println!("cargo:rustc-link-arg=-fuse-ld=lld");
+    }
 }

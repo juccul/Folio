@@ -150,6 +150,11 @@ impl Usage {
         }
     }
 }
+pub(super) fn page_bytes(page: &Page) -> usize {
+    let mut measure = Usage::default();
+    measure.page(page);
+    measure.bytes
+}
 impl Session {
     pub(super) fn memory_bytes(&self) -> usize {
         if let Some(bytes) = self.memory_usage.get() {

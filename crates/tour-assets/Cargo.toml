@@ -1,0 +1,5 @@
+[package]
+name = "folio-tour-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

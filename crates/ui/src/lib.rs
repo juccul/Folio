@@ -763,12 +763,17 @@ impl NotesView {
         let finished = polled.finished;
         let motion_changed =
             self.motion.borrow_mut().advance() || self.transitions.borrow().animating();
+        let tour_active = self.tour.is_some() && !self.controller.settings.reduce_motion;
+        let tour_fast = self
+            .tour
+            .as_ref()
+            .is_some_and(|t| !self.controller.settings.reduce_motion && t.needs_fast_frame());
         // The canvas's own animations (a selecting loop's morph) and the
-        // tour's demos redraw every frame while they play.
+        // tour's demos redraw while they play.
         let easing = self.canvas_ease.last.is_some()
             || self.canvas_glide.is_some()
             || self.controller.select_morph.is_some()
-            || (self.tour.is_some() && !self.controller.settings.reduce_motion);
+            || tour_active;
         let images_ready = paint::take_images_ready();
         // Ink and image rasters notify when they finish (`finished` / `images_ready`);
         // the view need not rebuild every frame while they run.
@@ -777,12 +782,20 @@ impl NotesView {
         // Waiting futures need a poll only at their timer's deadline; finished
         // background work wakes the window itself.
         // The updater wakes the window itself whenever its state moves on.
-        let fast = notify || self.controller.needs_fast_poll() || self.motion.borrow().needs_frame();
+        let fast = self.canvas_ease.last.is_some()
+            || self.canvas_glide.is_some()
+            || self.controller.select_morph.is_some()
+            || tour_fast
+            || self.controller.needs_animation_frame()
+            || self.motion.borrow().needs_frame()
+            || self.transitions.borrow().animating();
         let timer = polled
             .deadline
             .map(|at| at.saturating_duration_since(Instant::now()));
         if fast {
             tx.wake_after(Duration::from_millis(16));
+        } else if tour_active {
+            tx.wake_after(Duration::from_millis(33));
         } else if let Some(next) = [
             self.controller
                 .next_idle_wake()
@@ -807,8 +820,19 @@ impl NotesView {
     pub fn apply_effects(&mut self, window: Window, cx: Context<NotesView>, tx: &mut rune::Tx) {
         compat::apply(window.effects, tx);
         compat::apply(cx.effects, tx);
-        // Input resumes maintenance so newly started work runs at once.
-        tx.wake_after(Duration::from_millis(16));
+        // Only schedule a follow-up wake when animations or time-based
+        // deadlines actually need one; push workers wake via waker().
+        if self.controller.needs_animation_frame()
+            || self.motion.borrow().needs_frame()
+            || self.transitions.borrow().animating()
+            || self.canvas_ease.last.is_some()
+            || self.canvas_glide.is_some()
+            || self.controller.select_morph.is_some()
+        {
+            tx.wake_after(Duration::from_millis(16));
+        } else if let Some(next) = self.controller.next_idle_wake() {
+            tx.wake_after(next.max(Duration::from_millis(16)));
+        }
     }
     pub fn bindings() -> Vec<KeyBinding> {
         let mut bindings = vec![

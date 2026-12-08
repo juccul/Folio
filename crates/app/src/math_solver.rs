@@ -357,7 +357,12 @@ impl Service {
             .spawn(move || {
                 let mut client: Option<ProcessClient> = None;
                 loop {
-                    let task = match jobs.recv_timeout(IDLE_STOP) {
+                    let received = if client.is_some() {
+                        jobs.recv_timeout(IDLE_STOP)
+                    } else {
+                        jobs.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    };
+                    let task = match received {
                         Ok(Job::Solve(task)) => task,
                         // Dropping the service sets the final generation; skip queued warmups.
                         Ok(Job::Warm(_))
@@ -1441,6 +1446,10 @@ impl Controller {
             && !self.math_session.as_ref().is_some_and(|s| s.pending)
         {
             self.last_math_scan = Instant::now();
+            if self.session().linked_math.is_empty() {
+                self.math_ink_due = None;
+                return changed;
+            }
             let variables = match self.math_variables() {
                 Ok(v) => v,
                 Err(e) => {

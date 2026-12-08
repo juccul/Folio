@@ -107,7 +107,7 @@ impl Service {
         self.wakeup.set(wakeup);
     }
     pub fn new(_startup_pack: PathBuf) -> Self {
-        Self::with_idle_timeout(Duration::from_secs(5 * 60))
+        Self::with_idle_timeout(Duration::from_secs(90))
     }
     fn with_idle_timeout(idle_timeout: Duration) -> Self {
         let (tx, results) = mpsc::channel();
@@ -156,6 +156,7 @@ impl Service {
                         stop_process(&worker_process);
                         client = None;
                         stroke_engine = None;
+                        folio_platform::release_unused_memory();
                     }
                     let work = if client.is_some() || stroke_engine.is_some() {
                         match jobs

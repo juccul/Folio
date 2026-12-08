@@ -63,9 +63,19 @@ impl Controller {
         self.library_preview_recency.push_back(note);
         self.library_previews
             .insert(note, (updated, Arc::new(page), count));
-        while self.library_previews.len() > 24 {
+        const MAX_LIBRARY_PREVIEW_BYTES: usize = 6 * 1024 * 1024;
+        let mut total_bytes: usize = self
+            .library_previews
+            .values()
+            .map(|(_, p, _)| memory::page_bytes(p))
+            .sum();
+        while self.library_previews.len() > 24
+            || (self.library_previews.len() > 1 && total_bytes > MAX_LIBRARY_PREVIEW_BYTES)
+        {
             if let Some(id) = self.library_preview_recency.pop_front() {
-                self.library_previews.remove(&id);
+                if let Some((_, removed, _)) = self.library_previews.remove(&id) {
+                    total_bytes = total_bytes.saturating_sub(memory::page_bytes(&removed));
+                }
             } else {
                 break;
             }

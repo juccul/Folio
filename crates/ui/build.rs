@@ -48,8 +48,12 @@ fn merge_paths(body: &str) -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../apps/desktop/build_linux.rs");
     #[cfg(target_os = "linux")]
-    build_linux::link_libraries();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        build_linux::link_libraries();
+    }
     let dir = Path::new("assets/icons");
     println!("cargo:rerun-if-changed=assets/icons");
     let mut names: Vec<_> = fs::read_dir(dir)
@@ -62,6 +66,7 @@ fn main() {
     let mut out = String::new();
     let mut variants = Vec::new();
     for path in names {
+        println!("cargo:rerun-if-changed={}", path.display());
         let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
         let source = fs::read_to_string(&path).unwrap();
         let source = source.split("-->").last().unwrap();
@@ -130,9 +135,8 @@ fn main() {
         writeln!(out, "            Icon::{v} => &{},", v.to_uppercase()).unwrap();
     }
     writeln!(out, "        }}\n    }}\n}}").unwrap();
-    fs::write(
-        Path::new(&std::env::var("OUT_DIR").unwrap()).join("icons.rs"),
-        out,
-    )
-    .unwrap();
+    let out_path = Path::new(&std::env::var("OUT_DIR").unwrap()).join("icons.rs");
+    if fs::read_to_string(&out_path).ok().as_deref() != Some(out.as_str()) {
+        fs::write(&out_path, out).unwrap();
+    }
 }

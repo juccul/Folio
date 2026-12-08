@@ -1,5 +1,37 @@
 //! Reversible commands and undo/redo history.
 use super::*;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FxHasher(u64);
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= (b as u64) << (i * 8);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+}
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 /// Reversible, object-sized commands. History never copies a whole document.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,7 +102,7 @@ impl Command {
         #[derive(Default)]
         struct PageLookup {
             last: Option<(Id, Option<usize>)>,
-            indices: Option<std::collections::HashMap<Id, usize>>,
+            indices: Option<FxHashMap<Id, usize>>,
             searched: usize,
         }
         fn page_mut<'a>(
@@ -108,7 +140,7 @@ impl Command {
         #[derive(Default)]
         struct Removed {
             ids: Vec<Id>,
-            indexed: Option<std::collections::HashSet<Id>>,
+            indexed: Option<FxHashSet<Id>>,
         }
         impl Removed {
             fn insert(&mut self, id: Id) {
@@ -125,7 +157,7 @@ impl Command {
             }
         }
         fn remove_from_order(page: &mut Page, removed: Removed) {
-            let ids = if let Some(ids) = removed.indexed {
+            let ids: FxHashSet<Id> = if let Some(ids) = removed.indexed {
                 ids
             } else if removed.ids.len() == 1 {
                 page.order.retain(|id| *id != removed.ids[0]);
@@ -155,7 +187,7 @@ impl Command {
         let mut inserted = Vec::new();
         let mut removed: BTreeMap<Id, Removed> = BTreeMap::new();
         let mut page_indices = PageLookup::default();
-        let mut inserted_ids = std::collections::HashSet::<(Id, Id)>::new();
+        let mut inserted_ids = FxHashSet::<(Id, Id)>::default();
         let mut apply = |c: &Change, doc: &mut Document| match c {
             Change::InkText {
                 page,
@@ -310,6 +342,38 @@ impl Command {
         }
         // Restore original z-order after a batch deletion. Inserting immediately
         // while undoing in reverse shifts later objects into the wrong positions.
+        // Fast-path: when every newly inserted object was appended contiguously at
+        // the tail of `page.order`, truncate the tail in O(1) before sorting/merging
+        // instead of building a HashSet and scanning the entire page order.
+        let single_page = inserted
+            .first()
+            .is_some_and(|first| inserted.iter().all(|(p, _, _)| *p == first.0));
+        let mut tail_truncated_page: Option<Id> = None;
+        if single_page && !inserted.is_empty() {
+            let page_id = inserted[0].0;
+            if let Some(page) = page_mut(doc, page_id, &mut page_indices) {
+                let len = inserted.len();
+                if page.order.len() >= len {
+                    let suffix = page.order.len() - len;
+                    let is_tail = page.order[suffix..]
+                        .iter()
+                        .zip(inserted.iter())
+                        .all(|(ord_id, (_, ins_id, _))| ord_id == ins_id);
+                    if is_tail {
+                        let already_ordered =
+                            inserted.iter().enumerate().all(|(off, (_, _, idx))| {
+                                *idx == suffix + off
+                            });
+                        if already_ordered {
+                            inserted.clear();
+                        } else {
+                            page.order.truncate(suffix);
+                            tail_truncated_page = Some(page_id);
+                        }
+                    }
+                }
+            }
+        }
         inserted.sort_by_key(|(page, _, index)| (*page, *index));
         // Ordinary moves and metadata edits do not alter z-order. Appending
         // strokes already leaves them in the correct position; avoid scanning
@@ -324,27 +388,37 @@ impl Command {
                     .count();
             let objects = &inserted[start..end];
             if let Some(page) = page_mut(doc, page_id, &mut page_indices) {
+                let already_removed = tail_truncated_page == Some(page_id);
                 let suffix = page.order.len().saturating_sub(objects.len());
-                let already_ordered = objects.iter().enumerate().all(|(offset, (_, id, index))| {
-                    *index == suffix + offset && page.order.get(*index) == Some(id)
-                });
+                let already_ordered = !already_removed
+                    && objects.iter().enumerate().all(|(offset, (_, id, index))| {
+                        *index == suffix + offset && page.order.get(*index) == Some(id)
+                    });
                 if !already_ordered {
-                    let ids = objects
-                        .iter()
-                        .map(|(_, id, _)| *id)
-                        .collect::<std::collections::HashSet<_>>();
-                    page.order.retain(|id| !ids.contains(id));
+                    if !already_removed {
+                        let ids = objects
+                            .iter()
+                            .map(|(_, id, _)| *id)
+                            .collect::<FxHashSet<_>>();
+                        page.order.retain(|id| !ids.contains(id));
+                    }
                     if objects.len() > 1 && objects.windows(2).all(|pair| pair[0].2 < pair[1].2) {
                         // Merge distinct positions in one pass when restoring a
                         // large selection; repeated Vec::insert shifts the tail.
-                        let mut order = Vec::with_capacity(page.order.len() + objects.len());
-                        let mut remaining = std::mem::take(&mut page.order).into_iter();
-                        for (_, id, index) in objects {
-                            order
-                                .extend(remaining.by_ref().take(index.saturating_sub(order.len())));
-                            order.push(*id);
+                        let old = std::mem::take(&mut page.order);
+                        let mut order = Vec::with_capacity(old.len() + objects.len());
+                        let mut old_pos = 0;
+                        for &(_, id, index) in objects {
+                            let take = index.saturating_sub(order.len()).min(old.len() - old_pos);
+                            if take > 0 {
+                                order.extend_from_slice(&old[old_pos..old_pos + take]);
+                                old_pos += take;
+                            }
+                            order.push(id);
                         }
-                        order.extend(remaining);
+                        if old_pos < old.len() {
+                            order.extend_from_slice(&old[old_pos..]);
+                        }
                         page.order = order;
                     } else {
                         // Equal indices preserve the existing stable insertion semantics.

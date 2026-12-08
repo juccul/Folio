@@ -202,18 +202,23 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut rune::Tx) -> bool {
     // Frames no input caused land at once in Rune. A glide the user started
     // (wheel, zoom button, page jump) and the save status changing still
     // animate: the page count and zoom level roll, the status cross-fades.
-    let status = format!(
-        "{:?}{}",
-        view.controller.save_state(),
-        view.controller.activity_status()
-    );
-    if !scrolled_rows
-        && (view.canvas_ease.last.is_some()
+    if !scrolled_rows {
+        let moving = view.canvas_ease.last.is_some()
             || view.canvas_glide.is_some()
-            || view.last_status != status || compat::recent_input())
-    {
-        view.last_status = status;
-        tx.animated();
+            || compat::recent_input();
+        if moving {
+            tx.animated();
+        } else if changed || pen {
+            let status = format!(
+                "{:?}{}",
+                view.controller.save_state(),
+                view.controller.activity_status()
+            );
+            if view.last_status != status {
+                view.last_status = status;
+                tx.animated();
+            }
+        }
     }
     changed
 }

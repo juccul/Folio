@@ -140,26 +140,38 @@ pub(crate) fn closed(points: &[Point]) -> Option<Fit> {
     }
     // Fit in candidate edge frames, including tilted rectangles. Evidence near
     // all four corners keeps a rounded circle from becoming a bounding box.
-    let mut angles = vec![0., FRAC_PI_4];
-    angles.extend(
-        corners
-            .iter()
-            .zip(corners.iter().cycle().skip(1))
-            .take(corners.len())
-            .map(|(a, b)| (b.y - a.y).atan2(b.x - a.x)),
-    );
+    let mut angles = Vec::with_capacity(corners.len() + 2);
+    angles.push(0.0_f32);
+    angles.push(FRAC_PI_4);
+    for (a, b) in corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .take(corners.len())
+    {
+        let q = (b.y - a.y).atan2(b.x - a.x).rem_euclid(FRAC_PI_2);
+        if !angles.iter().any(|&prev| (prev - q).abs() < 1e-4) {
+            angles.push(q);
+        }
+    }
     let mut best: Option<Fit> = None;
+    let mut projected = Vec::with_capacity(points.len());
+    let mut xs = Vec::with_capacity(points.len());
+    let mut ys = Vec::with_capacity(points.len());
+    let low = (points.len() - 1) * 5 / 100;
+    let high = (points.len() - 1) * 95 / 100;
     for angle in angles {
         let (sin, cos) = angle.sin_cos();
-        let projected = points
-            .iter()
-            .map(|p| Point::new(p.x * cos + p.y * sin, -p.x * sin + p.y * cos))
-            .collect::<Vec<_>>();
-        let mut xs = projected.iter().map(|p| p.x).collect::<Vec<_>>();
-        let mut ys = projected.iter().map(|p| p.y).collect::<Vec<_>>();
+        projected.clear();
+        xs.clear();
+        ys.clear();
+        for p in points {
+            let x = p.x * cos + p.y * sin;
+            let y = -p.x * sin + p.y * cos;
+            projected.push(Point::new(x, y));
+            xs.push(x);
+            ys.push(y);
+        }
         // Small start/closure hooks should not expand the whole fitted box.
-        let low = (points.len() - 1) * 5 / 100;
-        let high = (points.len() - 1) * 95 / 100;
         let quantiles = |values: &mut [f32]| {
             let (below, upper, _) = values.select_nth_unstable_by(high, f32::total_cmp);
             let upper = *upper;
@@ -178,13 +190,11 @@ pub(crate) fn closed(points: &[Point]) -> Option<Fit> {
             r.max,
             Point::new(r.min.x, r.max.y),
         ];
-        if vertices.iter().any(|c| {
-            projected
-                .iter()
-                .map(|p| p.distance(*c))
-                .fold(f32::INFINITY, f32::min)
-                > 0.09
-        }) {
+        const CORNER_TOL2: f32 = 0.09 * 0.09;
+        if vertices
+            .iter()
+            .any(|c| !projected.iter().any(|p| p.distance_squared(*c) <= CORNER_TOL2))
+        {
             continue;
         }
         let (error, worst) = geometry::residual(&projected, &vertices, true);

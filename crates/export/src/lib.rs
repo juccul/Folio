@@ -199,12 +199,97 @@ pub fn object_svg(object: &Object, assets: &Path) -> Result<String> {
     write_object_svg(&mut out, object, assets, &mut path_buf, &mut scratch)?;
     Ok(out)
 }
+/// Fast font-advance measurement for Latin/basic text using the same `fontdb`
+/// face that `usvg` selects, avoiding O(W^2) XML formatting and SVG parsing
+/// during word wrapping. Falls back to `usvg` for complex scripts or missing faces.
+fn build_fast_measurer(
+    o: &TextBlock,
+    options: &resvg::usvg::Options<'static>,
+) -> Option<([f32; 128], std::collections::HashMap<char, f32>)> {
+    if !is_basic_latin_text(&o.text) {
+        return None;
+    }
+    let db = &options.fontdb;
+    let family_name = o.font_family.trim();
+    let family = if family_name.is_empty()
+        || family_name.eq_ignore_ascii_case("sans-serif")
+        || family_name.eq_ignore_ascii_case("sans")
+    {
+        resvg::usvg::fontdb::Family::SansSerif
+    } else if family_name.eq_ignore_ascii_case("serif") {
+        resvg::usvg::fontdb::Family::Serif
+    } else if family_name.eq_ignore_ascii_case("monospace") {
+        resvg::usvg::fontdb::Family::Monospace
+    } else {
+        resvg::usvg::fontdb::Family::Name(family_name)
+    };
+    let families = [family, resvg::usvg::fontdb::Family::SansSerif];
+    let query = resvg::usvg::fontdb::Query {
+        families: &families,
+        weight: if o.bold {
+            resvg::usvg::fontdb::Weight::BOLD
+        } else {
+            resvg::usvg::fontdb::Weight::NORMAL
+        },
+        stretch: resvg::usvg::fontdb::Stretch::Normal,
+        style: if o.italic {
+            resvg::usvg::fontdb::Style::Italic
+        } else {
+            resvg::usvg::fontdb::Style::Normal
+        },
+    };
+    let face_id = db.query(&query)?;
+    db.with_face_data(face_id, |data, face_index| {
+        let face = ttf_parser::Face::parse(data, face_index).ok()?;
+        let upem = face.units_per_em() as f32;
+        if upem <= 0. {
+            return None;
+        }
+        let scale = o.font_size / upem;
+        let fallback = o.font_size * 0.55;
+        let mut ascii = [0.0_f32; 128];
+        for code in 0u8..128 {
+            let ch = code as char;
+            ascii[code as usize] = face
+                .glyph_index(ch)
+                .and_then(|gid| face.glyph_hor_advance(gid))
+                .map_or(fallback, |adv| adv as f32 * scale);
+        }
+        let mut extra = std::collections::HashMap::new();
+        for ch in o.text.chars() {
+            if (ch as u32) >= 128 && !extra.contains_key(&ch) {
+                let w = face
+                    .glyph_index(ch)
+                    .and_then(|gid| face.glyph_hor_advance(gid))
+                    .map_or(fallback, |adv| adv as f32 * scale);
+                extra.insert(ch, w);
+            }
+        }
+        Some((ascii, extra))
+    })
+    .flatten()
+}
+
 /// Word wrapping uses the same local font shaping as SVG/PDF export. Explicit
 /// newlines remain paragraph boundaries; long individual words are retained.
 fn text_lines(o: &TextBlock) -> Vec<(bool, String)> {
     let width = o.rect.width().max(o.font_size);
     let options = text_block_options(o);
+    let fast = build_fast_measurer(o, &options);
+    let fallback_char = o.font_size * 0.6;
     let measure = |text: &str| {
+        if let Some((ref ascii, ref extra)) = fast {
+            let mut sum = 0.0_f32;
+            for ch in text.chars() {
+                let c = ch as u32;
+                sum += if c < 128 {
+                    ascii[c as usize]
+                } else {
+                    extra.get(&ch).copied().unwrap_or(fallback_char)
+                };
+            }
+            return sum;
+        }
         let svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"><text y=\"100\" font-family=\"{}\" font-size=\"{}\" font-weight=\"{}\" font-style=\"{}\">{}</text></svg>",
             escape(&o.font_family),
@@ -216,7 +301,7 @@ fn text_lines(o: &TextBlock) -> Vec<(bool, String)> {
         resvg::usvg::Tree::from_str(&svg, &options)
             .ok()
             .map(|t| t.root().abs_bounding_box().width())
-            .unwrap_or(text.chars().count() as f32 * o.font_size * 0.6)
+            .unwrap_or(text.chars().count() as f32 * fallback_char)
     };
     let reserve = if o.list == ListStyle::None {
         0.
@@ -828,6 +913,15 @@ fn minimal_svg_options(minimal: &MinimalFonts) -> resvg::usvg::Options<'static> 
     }
 }
 
+pub fn label_svg_options(label: &str) -> resvg::usvg::Options<'static> {
+    if is_basic_latin_text(label)
+        && let Some(minimal) = minimal_fonts()
+    {
+        return minimal_svg_options(minimal);
+    }
+    svg_options()
+}
+
 fn text_block_options(o: &TextBlock) -> resvg::usvg::Options<'static> {
     if let Some(minimal) = minimal_fonts()
         && minimal_covers_text(minimal, o)
@@ -968,18 +1062,9 @@ fn raster_page_in(
     clip_to_region: bool,
 ) -> Result<resvg::tiny_skia::Pixmap> {
     let hidden = page.hidden_sources();
-    let has_complex = page.ordered_objects().any(|o| {
-        !hidden.contains(&o.id())
-            && (!clip_to_region || o.bounds().intersects(region))
-            && !matches!(o.as_ref(), Object::Stroke(_) | Object::Shape(_))
-    });
-    if has_complex {
-        let svg = page_svg_in(page, assets, true, region, clip_to_region)?;
-        return raster_svg_limited(page, &svg, edge);
-    }
-    // Fast path for ink/shape/blank pages: render only the compact paper SVG
-    // (preserving exact pattern parity) and rasterize visible strokes/shapes
-    // directly with tiny-skia, avoiding multi-megabyte SVG XML allocation.
+    // Always rasterize paper + strokes/shapes directly with tiny-skia, and only
+    // render individual Text/Image/Equation objects through usvg/resvg in exact
+    // z-order — avoiding multi-megabyte SVG serialization of ink-heavy mixed pages.
     let paper = wrap_svg(
         region,
         region.width(),
@@ -991,12 +1076,15 @@ fn raster_page_in(
     let mut pixmap = raster_tree(&tree, scale)?;
     let view_tx = resvg::tiny_skia::Transform::from_scale(scale, scale)
         .pre_translate(-region.min.x, -region.min.y);
+    let scale_tx = resvg::tiny_skia::Transform::from_scale(scale, scale);
     let mut paint = resvg::tiny_skia::Paint {
         anti_alias: true,
         ..Default::default()
     };
     let mut path_buf = Vec::new();
     let mut scratch = OutlineScratch::default();
+    let mut complex_options: Option<resvg::usvg::Options<'static>> = None;
+    let mut obj_svg_buf = String::new();
     for object in page.ordered_objects().filter(|o| {
         !hidden.contains(&o.id()) && (!clip_to_region || o.bounds().intersects(region))
     }) {
@@ -1043,15 +1131,17 @@ fn raster_page_in(
                     None,
                 );
             }
-            _ => {}
+            Object::Text(_) | Object::Image(_) | Object::Equation(_) => {
+                obj_svg_buf.clear();
+                write_object_svg(&mut obj_svg_buf, object, assets, &mut path_buf, &mut scratch)?;
+                let wrapped = wrap_svg(region, region.width(), region.height(), &obj_svg_buf);
+                let opts = complex_options.get_or_insert_with(|| page_options(page));
+                let obj_tree = resvg::usvg::Tree::from_str(&wrapped, opts)?;
+                resvg::render(&obj_tree, scale_tx, &mut pixmap.as_mut());
+            }
         }
     }
     Ok(pixmap)
-}
-fn raster_svg_limited(page: &Page, svg: &str, edge: u32) -> Result<resvg::tiny_skia::Pixmap> {
-    let tree = resvg::usvg::Tree::from_str(svg, &page_options(page))?;
-    let scale = edge.clamp(1, 2048) as f32 / tree.size().width().max(tree.size().height()).max(1.);
-    raster_tree(&tree, scale)
 }
 pub fn raster_svg(svg: &str, scale: f32) -> Result<resvg::tiny_skia::Pixmap> {
     let has_text = svg.contains("<text")

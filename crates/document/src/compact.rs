@@ -745,6 +745,19 @@ impl PathSamples {
         }
     }
 
+    /// True iff decoding `self` yields the exact same IEEE-754 bits as `points`,
+    /// without allocating or re-encoding a new `PathSamples` buffer.
+    pub fn matches_slice(&self, points: &[PathPoint]) -> bool {
+        if self.len as usize != points.len() {
+            return false;
+        }
+        self.iter().zip(points.iter()).all(|(a, b)| {
+            a.position.x.to_bits() == b.position.x.to_bits()
+                && a.position.y.to_bits() == b.position.y.to_bits()
+                && a.radius.to_bits() == b.radius.to_bits()
+        })
+    }
+
     /// Construct directly from a previously encoded canonical byte slice after
     /// validating its exact length and recomputing local bounds and max radius.
     pub fn from_encoded(len: u32, bytes: &[u8]) -> Option<Self> {

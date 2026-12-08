@@ -1,5 +1,37 @@
 //! Structural validation of documents read from storage or the clipboard.
 use super::*;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FxHasher(u64);
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= (b as u64) << (i * 8);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+}
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 impl Document {
     /// Reject malformed geometry, styles and references before they reach
@@ -11,9 +43,11 @@ impl Document {
         if self.pages.is_empty() {
             return Err("A document needs at least one page".into());
         }
-        let mut ids = std::collections::HashSet::new();
-        for page in &self.pages {
-            if !ids.insert(page.id) {
+        let total_objects: usize = self.pages.iter().map(|p| p.order.len()).sum();
+        let mut ids: FxHashMap<Id, usize> =
+            FxHashMap::with_capacity_and_hasher(self.pages.len() + total_objects, Default::default());
+        for (page_idx, page) in self.pages.iter().enumerate() {
+            if ids.insert(page.id, usize::MAX).is_some() {
                 return Err("Duplicate page ID".into());
             }
             for entry in &page.ink_text {
@@ -24,7 +58,7 @@ impl Document {
                     || entry
                         .sources
                         .iter()
-                        .collect::<std::collections::HashSet<_>>()
+                        .collect::<FxHashSet<_>>()
                         .len()
                         != entry.sources.len()
                     || !entry.sources.iter().all(|id| {
@@ -52,21 +86,17 @@ impl Document {
             if !p.width.is_finite() || !p.height.is_finite() || p.width <= 0. || p.height <= 0. {
                 return Err("Invalid page size".into());
             }
-            if page.order.len() != page.objects.len()
-                || page
-                    .order
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    != page.order.len()
-            {
+            if page.order.len() != page.objects.len() {
                 return Err("Invalid object order".into());
             }
             for id in &page.order {
                 let Some(o) = page.objects.get(id) else {
                     return Err("Missing object".into());
                 };
-                if !ids.insert(*id) {
+                if let Some(prev_page) = ids.insert(*id, page_idx) {
+                    if prev_page == page_idx {
+                        return Err("Invalid object order".into());
+                    }
                     return Err("Duplicate object ID across pages".into());
                 }
                 if *id != o.id() {

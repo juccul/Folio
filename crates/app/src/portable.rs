@@ -119,6 +119,15 @@ fn sync_directories(root: &Path) -> Result<(), String> {
     }
     folio_platform::sync_directory(root).map_err(|e| e.to_string())
 }
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
 fn digest(path: &Path) -> Result<String, String> {
     let mut input = File::open(path).map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
@@ -130,7 +139,7 @@ fn digest(path: &Path) -> Result<String, String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex_lower(&hash.finalize()))
 }
 fn regular(path: &Path) -> Result<(), String> {
     if !fs::symlink_metadata(path)
@@ -159,9 +168,9 @@ fn collect(
             if entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.starts_with('.'))
+                .is_some_and(|name| name.starts_with('.') || name.ends_with(".scroll.png"))
             {
-                // Skip atomic temp files (e.g. `.preview-*.png` from PDF scroll previews).
+                // Skip atomic temp files and regenerable PDF scroll previews.
                 continue;
             }
             let name = path

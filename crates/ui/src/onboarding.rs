@@ -21,6 +21,16 @@ pub(super) struct Tour {
     ripples: Ripples,
 }
 
+impl Tour {
+    /// Full 60 Hz pacing while entrances or water ripples are actively moving;
+    /// once settled to the ambient float + 15 fps WebP demo clip, 30 Hz suffices.
+    pub(super) fn needs_fast_frame(&self) -> bool {
+        !self.ripples.calm
+            || self.opened.elapsed().as_secs_f32() < 1.8
+            || self.stepped.elapsed().as_secs_f32() < 1.8
+    }
+}
+
 struct Step {
     title: &'static str,
     body: &'static str,
@@ -30,23 +40,20 @@ struct Step {
     clip: [&'static [u8]; 2],
 }
 
-const STEPS: &[Step] = &[
+static STEPS: &[Step] = &[
     Step {
         title: "Welcome to Folio",
         body: "A notebook that understands your handwriting. Here is what your pen can do.",
         short: "Write",
-        clip: [
-            include_bytes!("../assets/tour/write-dark.webp"),
-            include_bytes!("../assets/tour/write-light.webp"),
-        ],
+        clip: [folio_tour_assets::WRITE_DARK, folio_tour_assets::WRITE_LIGHT],
     },
     Step {
         title: "Circle to select",
         body: "Draw a loop around ink and hold the pen still. It is selected, ready to move, copy or convert.",
         short: "Select",
         clip: [
-            include_bytes!("../assets/tour/encircle-dark.webp"),
-            include_bytes!("../assets/tour/encircle-light.webp"),
+            folio_tour_assets::ENCIRCLE_DARK,
+            folio_tour_assets::ENCIRCLE_LIGHT,
         ],
     },
     Step {
@@ -54,35 +61,29 @@ const STEPS: &[Step] = &[
         body: "Scribble over a word to erase it. Undo brings it back.",
         short: "Erase",
         clip: [
-            include_bytes!("../assets/tour/scratch-dark.webp"),
-            include_bytes!("../assets/tour/scratch-light.webp"),
+            folio_tour_assets::SCRATCH_DARK,
+            folio_tour_assets::SCRATCH_LIGHT,
         ],
     },
     Step {
         title: "Hold for perfect shapes",
         body: "Hold at the end of a stroke and a rough circle or line snaps into shape.",
         short: "Shapes",
-        clip: [
-            include_bytes!("../assets/tour/snap-dark.webp"),
-            include_bytes!("../assets/tour/snap-light.webp"),
-        ],
+        clip: [folio_tour_assets::SNAP_DARK, folio_tour_assets::SNAP_LIGHT],
     },
     Step {
         title: "Math that answers itself",
         body: "Write a calculation and an equals sign. The answer appears in your own handwriting.",
         short: "Math",
-        clip: [
-            include_bytes!("../assets/tour/math-dark.webp"),
-            include_bytes!("../assets/tour/math-light.webp"),
-        ],
+        clip: [folio_tour_assets::MATH_DARK, folio_tour_assets::MATH_LIGHT],
     },
     Step {
         title: "Turn writing into text",
         body: "Circle handwriting with the lasso and choose Convert to text. Review it, then replace the ink.",
         short: "Convert",
         clip: [
-            include_bytes!("../assets/tour/convert-dark.webp"),
-            include_bytes!("../assets/tour/convert-light.webp"),
+            folio_tour_assets::CONVERT_DARK,
+            folio_tour_assets::CONVERT_LIGHT,
         ],
     },
     Step {
@@ -90,8 +91,8 @@ const STEPS: &[Step] = &[
         body: "Select a problem and choose Solve. The solver reads it and works through it one step at a time.",
         short: "Solve",
         clip: [
-            include_bytes!("../assets/tour/solve-dark.webp"),
-            include_bytes!("../assets/tour/solve-light.webp"),
+            folio_tour_assets::SOLVE_DARK,
+            folio_tour_assets::SOLVE_LIGHT,
         ],
     },
     Step {
@@ -99,18 +100,18 @@ const STEPS: &[Step] = &[
         body: "Make handwriting searchable, then find it from the search bar like typed text.",
         short: "Find",
         clip: [
-            include_bytes!("../assets/tour/search-dark.webp"),
-            include_bytes!("../assets/tour/search-light.webp"),
+            folio_tour_assets::SEARCH_DARK,
+            folio_tour_assets::SEARCH_LIGHT,
         ],
     },
 ];
 
 /// The closing step, after the features: it plays the first clip again.
-const READY: Step = Step {
+static READY: Step = Step {
     title: "You are all set",
     body: "Try it all in the starter document, or start with a blank page. The tour stays in Help.",
     short: "Ready",
-    clip: STEPS[0].clip,
+    clip: [folio_tour_assets::WRITE_DARK, folio_tour_assets::WRITE_LIGHT],
 };
 
 /// The step at `index`, the closing one after the features.
@@ -270,6 +271,7 @@ struct Ripples {
     origin: (f32, f32),
     height: Vec<f32>,
     speed: Vec<f32>,
+    next_speed: Vec<f32>,
     /// The cells under a wall: they hold still.
     solid: Vec<bool>,
     /// Walls and origin used to compute `solid`, so static frames skip the scan.
@@ -282,6 +284,8 @@ struct Ripples {
     calm: bool,
     /// Where the pointer was last seen.
     pointer: Option<(f32, f32)>,
+    /// Single GPU texture holding all backdrop dots (1 quad instead of ~5,700 stroke instances).
+    pixels: Option<rune::Pixels>,
 }
 
 impl Ripples {
@@ -297,6 +301,7 @@ impl Ripples {
             (self.cols, self.rows) = (cols, rows);
             self.height = vec![0.; cols * rows];
             self.speed = vec![0.; cols * rows];
+            self.next_speed = vec![0.; cols * rows];
             self.solid = vec![false; cols * rows];
             self.cached_walls.clear();
             self.calm = true;
@@ -415,17 +420,20 @@ impl Ripples {
                 / 6.
         };
         let (h, v) = (&self.height, &self.speed);
-        let mut next = self.speed.clone();
+        if self.next_speed.len() != v.len() {
+            self.next_speed.resize(v.len(), 0.);
+        }
+        self.next_speed.copy_from_slice(v);
         for j in 1..self.rows - 1 {
             for i in 1..c - 1 {
                 let k = j * c + i;
                 if self.solid[k] {
                     continue;
                 }
-                next[k] = (v[k] + RIPPLE_PULL * laplacian(h, k) + RIPPLE_VISCOSITY * laplacian(v, k)) * RIPPLE_KEEP;
+                self.next_speed[k] = (v[k] + RIPPLE_PULL * laplacian(h, k) + RIPPLE_VISCOSITY * laplacian(v, k)) * RIPPLE_KEEP;
             }
         }
-        self.speed = next;
+        std::mem::swap(&mut self.speed, &mut self.next_speed);
         let mut stirred = 0_f32;
         for (height, speed) in self.height.iter_mut().zip(&self.speed) {
             *height = (*height + speed) * 0.997;
@@ -437,14 +445,18 @@ impl Ripples {
             self.calm = true;
         }
     }
-    /// Every dot outside the walls, at rest or lit by the wave front over
-    /// it, as one shape in window points, fading out toward the window's
-    /// edges. Two slow, broad waves cross the grid `t` seconds in, so even
-    /// still water breathes a little.
-    fn dots(&self, theme: Theme, w: f32, h: f32, t: f32) -> rune::Shape {
-        let ink = rgb(theme.ink);
+    /// Rasterize all backdrop dots into a single GPU texture so the tour draws
+    /// 1 GPU quad instead of ~5,700 individual vector stroke instances.
+    fn dots_pixels(&mut self, theme: Theme, w: f32, h: f32, t: f32) -> rune::Pixels {
+        let pw = (w.ceil() as u32).max(1);
+        let ph = (h.ceil() as u32).max(1);
+        let mut rgba = vec![0u8; (pw as usize) * (ph as usize) * 4];
+        let ir = ((theme.ink >> 16) & 0xff) as u8;
+        let ig = ((theme.ink >> 8) & 0xff) as u8;
+        let ib = (theme.ink & 0xff) as u8;
         let (rest, lit) = if theme.dark { (0.14, 0.6) } else { (0.15, 0.5) };
-        let mut shape = rune::Shape::new();
+        let pw_i = pw as i32;
+        let ph_i = ph as i32;
         for j in 0..self.rows {
             for i in 0..self.cols {
                 let k = j * self.cols + i;
@@ -454,8 +466,6 @@ impl Ripples {
                 let (x, y) = self.at(i, j);
                 let edge = (x.min(w - x).min(y).min(h - y) / 120.).clamp(0., 1.);
                 let edge = edge * edge * (3. - 2. * edge);
-                // The fronts light up (presses push the water down), the
-                // swells between them stay dark: concentric rings.
                 let water = self.height.get(k).copied().unwrap_or(0.);
                 let glow = (-water / RIPPLE_FULL).clamp(0., 1.).powf(1.3);
                 let breath = (0.5 + 0.5 * (x * 0.011 - y * 0.007 + t * 0.8).sin())
@@ -465,16 +475,42 @@ impl Ripples {
                     continue;
                 }
                 let radius = DOT_RADIUS.0 + 0.15 * breath + (DOT_RADIUS.1 - DOT_RADIUS.0) * glow;
-                shape = shape.stroke_with(
-                    vec![[x, y], [x + 0.01, y]],
-                    false,
-                    radius * 2.,
-                    rune::LineCap::Round,
-                    ink.opacity(alpha).color(),
-                );
+                let reach = radius + 0.75;
+                let x0 = ((x - reach).floor() as i32).max(0);
+                let x1 = ((x + reach).ceil() as i32).min(pw_i - 1);
+                let y0 = ((y - reach).floor() as i32).max(0);
+                let y1 = ((y + reach).ceil() as i32).min(ph_i - 1);
+                let r_outer = radius + 0.5;
+                let r_outer2 = r_outer * r_outer;
+                for py in y0..=y1 {
+                    let dy = py as f32 + 0.5 - y;
+                    let dy2 = dy * dy;
+                    let row_off = (py as usize) * (pw as usize);
+                    for px in x0..=x1 {
+                        let dx = px as f32 + 0.5 - x;
+                        let d2 = dx * dx + dy2;
+                        if d2 >= r_outer2 {
+                            continue;
+                        }
+                        let cov = (r_outer - d2.sqrt()).clamp(0., 1.);
+                        let a = (alpha * cov * 255.0 + 0.5) as u8;
+                        if a == 0 {
+                            continue;
+                        }
+                        let idx = (row_off + px as usize) * 4;
+                        if a > rgba[idx + 3] {
+                            rgba[idx] = ir;
+                            rgba[idx + 1] = ig;
+                            rgba[idx + 2] = ib;
+                            rgba[idx + 3] = a;
+                        }
+                    }
+                }
             }
         }
-        shape
+        let pixels = self.pixels.get_or_insert_with(rune::Pixels::new);
+        pixels.set(pw, ph, rgba);
+        pixels.clone()
     }
 }
 
@@ -666,7 +702,7 @@ impl NotesView {
         if !reduce {
             tour.ripples.advance();
         }
-        let dots = tour.ripples.dots(theme, w, h, ambient);
+        let dots = tour.ripples.dots_pixels(theme, w, h, ambient);
         let (from, back_label_from, on_label_from) = {
             let from = tour.from;
             let (back, on) = button_labels(from);
@@ -687,7 +723,7 @@ impl NotesView {
             .absolute()
             .inset_0()
             .el(move |e| {
-                e.shape(dots)
+                e.pixels(&dots)
                     .motion(rune::Spring::NONE)
                     .instant_changes()
                     .on_pointer_move(|s: &mut AppState, p: rune::PointerPress| {

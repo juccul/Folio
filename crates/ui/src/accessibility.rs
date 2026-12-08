@@ -26,12 +26,23 @@ impl Rect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Semantics {
-    role: &'static str,
-    group: Option<(u64, &'static str, &'static str)>,
-    toggle: bool,
+pub(super) struct Semantics {
+    pub(super) role: &'static str,
+    pub(super) group: Option<(u64, &'static str, &'static str)>,
+    pub(super) toggle: bool,
 }
-fn semantics(key: &str) -> Semantics {
+impl Semantics {
+    #[inline]
+    pub(super) fn glide_group(self) -> Option<u64> {
+        let (id, _, _) = self.group?;
+        (!matches!(id, 20 | 21 | 22 | 31 | 32 | 33)).then_some(id)
+    }
+    #[inline]
+    pub(super) fn selects(self) -> bool {
+        matches!(self.role, "tab" | "treeitem" | "option")
+    }
+}
+pub(super) fn semantics(key: &str) -> Semantics {
     let radio = |id, label| Semantics {
         role: "radio",
         group: Some((id, label, "radiogroup")),
@@ -209,22 +220,6 @@ fn semantics(key: &str) -> Semantics {
     }
     button
 }
-pub(super) fn role(key: &str) -> &'static str {
-    semantics(key).role
-}
-pub(super) fn toggles(key: &str) -> bool {
-    semantics(key).toggle
-}
-/// The selection group whose highlight glides from one member to the next
-/// (library filters, segmented choices, settings sections). Groups that mark
-/// their choice another way (tools, tabs, folders, pages, swatches) have none.
-pub(super) fn glide_group(key: &str) -> Option<u64> {
-    let (id, _, _) = semantics(key).group?;
-    (!matches!(id, 20 | 21 | 22 | 31 | 32 | 33)).then_some(id)
-}
-pub(super) fn selects(key: &str) -> bool {
-    matches!(semantics(key).role, "tab" | "treeitem" | "option")
-}
 struct Control {
     key: String,
     callback: Callback,
@@ -234,6 +229,7 @@ struct Control {
 #[derive(Default)]
 pub struct Accessibility {
     controls: RefCell<Vec<Control>>,
+    control_index: RefCell<HashMap<String, usize>>,
     bounds: RefCell<HashMap<String, Rect>>,
 }
 impl Accessibility {
@@ -258,6 +254,7 @@ impl Accessibility {
             bounds.retain(|k, _| live.contains(k.as_str()));
         }
         controls.clear();
+        self.control_index.borrow_mut().clear();
     }
     pub fn label_for(key: &str, label: &str) -> String {
         match key {
@@ -302,21 +299,22 @@ impl Accessibility {
             focus: focus.clone(),
         };
         let mut controls = self.controls.borrow_mut();
-        if let Some(existing) = controls.iter_mut().find(|c| c.key == key) {
-            *existing = control;
+        let mut index = self.control_index.borrow_mut();
+        if let Some(&slot) = index.get(key) {
+            controls[slot] = control;
         } else {
+            let slot = controls.len();
             controls.push(control);
+            index.insert(key.to_owned(), slot);
         }
         (key.to_owned(), focus)
     }
     pub fn focus_control(&self, key: &str, window: &mut Window) {
-        if let Some(control) = self
-            .controls
-            .borrow()
-            .iter()
-            .find(|c| c.key == key && c.enabled)
-        {
-            control.focus.focus(window);
+        if let Some(&slot) = self.control_index.borrow().get(key) {
+            let controls = self.controls.borrow();
+            if let Some(control) = controls.get(slot).filter(|c| c.enabled) {
+                control.focus.focus(window);
+            }
         }
     }
     pub fn group_neighbor(&self, key: &str, forward: bool) -> Option<(Callback, FocusHandle)> {

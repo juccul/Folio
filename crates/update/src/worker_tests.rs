@@ -38,7 +38,7 @@ impl Distribution {
                 "https://github.com/{}/releases/download/v{version}/folio-{version}-{suffix}",
                 self.channel.repository
             ),
-            sha256: format!("{:x}", Sha256::digest(&self.package)),
+            sha256: download::hex_lower(&Sha256::digest(&self.package)),
             size: self.package.len() as u64,
         };
         Release {

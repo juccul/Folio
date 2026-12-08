@@ -69,31 +69,412 @@ const MULTI_CHAR_CONFUSIONS: &[(&str, &str)] = &[
     ("d", "ol"),
 ];
 
+/// Flat streaming collector for `{ word: count }` JSON maps, avoiding per-key
+/// `String` heap allocations and temporary `HashMap` tables during LM load.
+#[derive(Default)]
+struct FlatCountMap {
+    arena: Vec<u8>,
+    entries: Vec<(u32, u16, u32)>,
+}
+
+impl<'de> serde::Deserialize<'de> for FlatCountMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVis;
+        impl<'de> serde::de::Visitor<'de> for MapVis {
+            type Value = FlatCountMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of strings to u32 counts")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                struct KeySeed<'a>(&'a mut Vec<u8>);
+                impl<'de> serde::de::DeserializeSeed<'de> for KeySeed<'_> {
+                    type Value = Option<(u32, u16)>;
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Self::Value, D::Error> {
+                        struct StrVis<'a>(&'a mut Vec<u8>);
+                        impl<'de> serde::de::Visitor<'de> for StrVis<'_> {
+                            type Value = Option<(u32, u16)>;
+                            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                                f.write_str("a string key")
+                            }
+                            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                                let Ok(len) = u16::try_from(v.len()) else {
+                                    return Ok(None);
+                                };
+                                let Ok(off) = u32::try_from(self.0.len()) else {
+                                    return Ok(None);
+                                };
+                                self.0.extend_from_slice(v.as_bytes());
+                                Ok(Some((off, len)))
+                            }
+                        }
+                        deserializer.deserialize_str(StrVis(self.0))
+                    }
+                }
+                let mut out = FlatCountMap::default();
+                while let Some(key) = map.next_key_seed(KeySeed(&mut out.arena))? {
+                    let count: u32 = map.next_value()?;
+                    if let Some((off, len)) = key {
+                        out.entries.push((off, len, count));
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(MapVis)
+    }
+}
+
+/// Flat streaming collector for fixed-byte character n-gram JSON maps (`char3`/`char4`).
+struct FixedNgramMap<const N: usize>(Vec<([u8; N], u32)>);
+
+impl<const N: usize> Default for FixedNgramMap<N> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, const N: usize> serde::Deserialize<'de> for FixedNgramMap<N> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVis<const N: usize>;
+        impl<'de, const N: usize> serde::de::Visitor<'de> for MapVis<N> {
+            type Value = FixedNgramMap<N>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of fixed-length n-gram strings to u32 counts")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                struct KeySeed<const N: usize>;
+                impl<'de, const N: usize> serde::de::DeserializeSeed<'de> for KeySeed<N> {
+                    type Value = Option<[u8; N]>;
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Self::Value, D::Error> {
+                        struct StrVis<const N: usize>;
+                        impl<'de, const N: usize> serde::de::Visitor<'de> for StrVis<N> {
+                            type Value = Option<[u8; N]>;
+                            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                                f.write_str("an n-gram string key")
+                            }
+                            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                                Ok(<[u8; N]>::try_from(v.as_bytes()).ok())
+                            }
+                        }
+                        deserializer.deserialize_str(StrVis::<N>)
+                    }
+                }
+                let mut entries = Vec::new();
+                while let Some(key) = map.next_key_seed(KeySeed::<N>)? {
+                    let count: u32 = map.next_value()?;
+                    if let Some(bytes) = key {
+                        entries.push((bytes, count));
+                    }
+                }
+                Ok(FixedNgramMap(entries))
+            }
+        }
+        deserializer.deserialize_map(MapVis::<N>)
+    }
+}
+
 #[derive(Deserialize)]
 struct LmStatsRaw {
     total_words: u64,
-    words: HashMap<String, u32>,
-    words_lower: HashMap<String, u32>,
+    words: FlatCountMap,
+    words_lower: FlatCountMap,
     #[serde(default)]
-    bigrams: HashMap<String, u32>,
+    bigrams: FlatCountMap,
     #[serde(default)]
-    char4: HashMap<String, u32>,
+    char4: FixedNgramMap<4>,
     #[serde(default)]
-    char3: HashMap<String, u32>,
+    char3: FixedNgramMap<3>,
+}
+
+const BOS_ID: u32 = u32::MAX;
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv1a_64_without(bytes: &[u8], skip: usize) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in &bytes[..skip] {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for &b in &bytes[skip + 1..] {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// True iff `del` equals `full` with exactly one byte removed.
+#[inline]
+fn is_del1_of(del: &[u8], full: &[u8]) -> bool {
+    if full.len() != del.len() + 1 {
+        return false;
+    }
+    let mut i = 0;
+    while i < del.len() && del[i] == full[i] {
+        i += 1;
+    }
+    del[i..] == full[i + 1..]
+}
+
+struct WordLpTable {
+    arena: Vec<u8>,
+    entries: Vec<(u32, u16, f32)>,
+}
+
+impl WordLpTable {
+    fn from_flat(mut map: FlatCountMap, log_tot: f32) -> Self {
+        let mut entries: Vec<(u32, u16, f32)> = map
+            .entries
+            .into_iter()
+            .map(|(off, len, c)| (off, len, ((c as f32) + 1.0).ln() - log_tot))
+            .collect();
+        let arena = &mut map.arena;
+        entries.sort_unstable_by(|a, b| {
+            let sa = &arena[a.0 as usize..a.0 as usize + a.1 as usize];
+            let sb = &arena[b.0 as usize..b.0 as usize + b.1 as usize];
+            sa.cmp(sb)
+        });
+        // Keep last value if duplicate keys existed in JSON.
+        entries.dedup_by(|a, b| {
+            let sa = &arena[a.0 as usize..a.0 as usize + a.1 as usize];
+            let sb = &arena[b.0 as usize..b.0 as usize + b.1 as usize];
+            if sa == sb {
+                b.2 = a.2;
+                true
+            } else {
+                false
+            }
+        });
+        arena.shrink_to_fit();
+        entries.shrink_to_fit();
+        Self {
+            arena: map.arena,
+            entries,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<f32> {
+        let kb = key.as_bytes();
+        self.entries
+            .binary_search_by(|&(off, len, _)| {
+                self.arena[off as usize..off as usize + len as usize].cmp(kb)
+            })
+            .ok()
+            .map(|i| self.entries[i].2)
+    }
+}
+
+struct LowerTable {
+    arena: Vec<u8>,
+    entries: Vec<(u32, u16, u32)>,
+}
+
+impl LowerTable {
+    fn from_flat(mut map: FlatCountMap, extra_bigrams: &FlatCountMap) -> Self {
+        let mut arena = std::mem::take(&mut map.arena);
+        let mut entries = std::mem::take(&mut map.entries);
+        // Sort initial words_lower so we can binary-search for missing bigram endpoints.
+        entries.sort_unstable_by(|a, b| {
+            let sa = &arena[a.0 as usize..a.0 as usize + a.1 as usize];
+            let sb = &arena[b.0 as usize..b.0 as usize + b.1 as usize];
+            sa.cmp(sb)
+        });
+        entries.dedup_by(|a, b| {
+            let sa = &arena[a.0 as usize..a.0 as usize + a.1 as usize];
+            let sb = &arena[b.0 as usize..b.0 as usize + b.1 as usize];
+            if sa == sb {
+                b.2 = a.2;
+                true
+            } else {
+                false
+            }
+        });
+        // Ensure every bigram endpoint exists in `words_lower` (with count 0 if OOV)
+        // so bigrams can be packed purely as `(prev_id, next_id) -> f32`.
+        let initial_len = entries.len();
+        let mut added = false;
+        for &(off, len, _) in &extra_bigrams.entries {
+            let s = &extra_bigrams.arena[off as usize..off as usize + len as usize];
+            let Some(sp) = s.iter().position(|&b| b == b' ') else {
+                continue;
+            };
+            for part in [&s[..sp], &s[sp + 1..]] {
+                if part == b"<s>" {
+                    continue;
+                }
+                let found = entries[..initial_len]
+                    .binary_search_by(|&(o, l, _)| arena[o as usize..o as usize + l as usize].cmp(part))
+                    .is_ok();
+                if !found
+                    && let (Ok(new_off), Ok(new_len)) =
+                        (u32::try_from(arena.len()), u16::try_from(part.len()))
+                {
+                    arena.extend_from_slice(part);
+                    entries.push((new_off, new_len, 0));
+                    added = true;
+                }
+            }
+        }
+        if added {
+            entries.sort_unstable_by(|a, b| {
+                let sa = &arena[a.0 as usize..a.0 as usize + a.1 as usize];
+                let sb = &arena[b.0 as usize..b.0 as usize + b.1 as usize];
+                sa.cmp(sb)
+            });
+            entries.dedup_by(|a, b| {
+                let sa = &arena[a.0 as usize..a.0 as usize + a.1 as usize];
+                let sb = &arena[b.0 as usize..b.0 as usize + b.1 as usize];
+                if sa == sb {
+                    b.2 = b.2.max(a.2);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        arena.shrink_to_fit();
+        entries.shrink_to_fit();
+        Self { arena, entries }
+    }
+
+    #[inline]
+    fn word_at(&self, idx: usize) -> &str {
+        let (off, len, _) = self.entries[idx];
+        // SAFETY: all slices inserted into `arena` originated from valid UTF-8 `String`s.
+        unsafe { std::str::from_utf8_unchecked(&self.arena[off as usize..off as usize + len as usize]) }
+    }
+
+    #[inline]
+    fn index_of(&self, key: &str) -> Option<u32> {
+        let kb = key.as_bytes();
+        self.entries
+            .binary_search_by(|&(off, len, _)| {
+                self.arena[off as usize..off as usize + len as usize].cmp(kb)
+            })
+            .ok()
+            .map(|i| i as u32)
+    }
+
+    #[inline]
+    fn get_count(&self, key: &str) -> u32 {
+        self.index_of(key)
+            .map_or(0, |i| self.entries[i as usize].2)
+    }
+
+    #[inline]
+    fn get_key_count(&self, key: &str) -> Option<(&str, u32)> {
+        self.index_of(key).map(|i| {
+            let idx = i as usize;
+            (self.word_at(idx), self.entries[idx].2)
+        })
+    }
+}
+
+struct Del1Index {
+    hashes: Vec<u64>,
+    wids: Vec<u32>,
+}
+
+impl Del1Index {
+    fn build(lower: &LowerTable, lex_words: &[u32]) -> Self {
+        let total_pairs: usize = lex_words
+            .iter()
+            .map(|&li| lower.entries[li as usize].1 as usize)
+            .sum();
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(total_pairs);
+        for (wid_idx, &li) in lex_words.iter().enumerate() {
+            let wid = wid_idx as u32;
+            let bytes = lower.word_at(li as usize).as_bytes();
+            for i in 0..bytes.len() {
+                pairs.push((fnv1a_64_without(bytes, i), wid));
+            }
+        }
+        pairs.sort_unstable();
+        let mut hashes = Vec::with_capacity(pairs.len());
+        let mut wids = Vec::with_capacity(pairs.len());
+        let mut i = 0;
+        while i < pairs.len() {
+            let h = pairs[i].0;
+            let mut j = i + 1;
+            while j < pairs.len() && pairs[j].0 == h {
+                j += 1;
+            }
+            let mut kept = 0usize;
+            let mut prev_wid = u32::MAX;
+            for &(_, wid) in &pairs[i..j] {
+                if wid == prev_wid {
+                    continue;
+                }
+                prev_wid = wid;
+                if kept < DEL1_BUCKET_CAP {
+                    hashes.push(h);
+                    wids.push(wid);
+                    kept += 1;
+                }
+            }
+            i = j;
+        }
+        hashes.shrink_to_fit();
+        wids.shrink_to_fit();
+        Self { hashes, wids }
+    }
+
+    #[inline]
+    fn for_each_match<'a>(
+        &self,
+        del_key: &str,
+        lower: &'a LowerTable,
+        lex_words: &[u32],
+        mut f: impl FnMut(&'a str),
+    ) {
+        let kb = del_key.as_bytes();
+        let h = fnv1a_64(kb);
+        let mut pos = self.hashes.partition_point(|&x| x < h);
+        while pos < self.hashes.len() && self.hashes[pos] == h {
+            let wid = self.wids[pos] as usize;
+            let word = lower.word_at(lex_words[wid] as usize);
+            if is_del1_of(kb, word.as_bytes()) {
+                f(word);
+            }
+            pos += 1;
+        }
+    }
 }
 
 pub struct BigramLexiconLm {
-    word_lp: HashMap<String, f32>,
-    lower_lp: HashMap<String, f32>,
-    lower_counts: HashMap<String, u32>,
-    bigram_lp: HashMap<String, f32>,
-    char4: HashMap<String, u32>,
-    char3: HashMap<String, u32>,
+    word_lp: WordLpTable,
+    lower: LowerTable,
+    bigram_lp: Vec<(u64, f32)>,
+    char4: Vec<([u8; 4], u32)>,
+    char3: Vec<([u8; 3], u32)>,
     log_tot: f32,
-    /// Corpus-attested lowercase words sorted by descending frequency (id -> (word, count)).
-    lex_words: Vec<(String, u32)>,
-    /// SymSpell 1-delete inverted index mapping delete-key -> top word ids in `lex_words`.
-    del1: HashMap<String, Vec<u32>>,
+    /// Indices into `lower.entries` for corpus-attested lowercase words (count >= 3),
+    /// sorted by descending frequency then lexicographically.
+    lex_words: Vec<u32>,
+    /// Lazy compact SymSpell 1-delete index built on first OOV candidate lookup.
+    del1: std::sync::OnceLock<Del1Index>,
 }
 
 impl BigramLexiconLm {
@@ -107,69 +488,112 @@ impl BigramLexiconLm {
 
     fn from_raw(raw: LmStatsRaw) -> Self {
         let log_tot = ((raw.total_words.max(1) as f64) + 20000.0).ln() as f32;
-        let word_lp: HashMap<String, f32> = raw
-            .words
-            .into_iter()
-            .map(|(w, c)| (w, ((c as f32) + 1.0).ln() - log_tot))
-            .collect();
-        let lower_counts = raw.words_lower;
-        let lower_lp: HashMap<String, f32> = lower_counts
-            .iter()
-            .map(|(w, &c)| (w.clone(), ((c as f32) + 1.0).ln() - log_tot))
-            .collect();
-        let bigram_lp: HashMap<String, f32> = raw
-            .bigrams
-            .into_iter()
-            .map(|(bg, c)| {
-                let prev_w = bg.split(' ').next().unwrap_or("");
-                let denom = (lower_counts.get(prev_w).copied().unwrap_or(50) as f32) + 100.0;
-                (bg, (((c as f32) + 0.5) / denom).ln())
-            })
-            .collect();
+        let word_lp = WordLpTable::from_flat(raw.words, log_tot);
+        let lower = LowerTable::from_flat(raw.words_lower, &raw.bigrams);
 
-        // Build compact SymSpell 1-delete index over corpus-attested words (count >= 3).
-        let mut lex_words: Vec<(String, u32)> = lower_counts
-            .iter()
-            .filter(|(w, c)| {
-                **c >= 3
-                    && w.len() >= 2
-                    && w.len() <= 20
-                    && w.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
-            })
-            .map(|(w, &c)| (w.clone(), c))
-            .collect();
-        lex_words.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let mut del1: HashMap<String, Vec<u32>> = HashMap::with_capacity(lex_words.len() * 4);
-        let mut key_buf = String::with_capacity(20);
-        for (idx, (w, _)) in lex_words.iter().enumerate() {
-            let wid = idx as u32;
-            let bytes = w.as_bytes();
-            for i in 0..bytes.len() {
-                key_buf.clear();
-                key_buf.push_str(&w[..i]);
-                key_buf.push_str(&w[i + 1..]);
-                if let Some(bucket) = del1.get_mut(&key_buf) {
-                    if bucket.len() < DEL1_BUCKET_CAP && *bucket.last().unwrap() != wid {
-                        bucket.push(wid);
-                    }
-                } else {
-                    del1.insert(key_buf.clone(), vec![wid]);
-                }
-            }
+        let mut bigram_lp: Vec<(u64, f32)> = Vec::with_capacity(raw.bigrams.entries.len());
+        for &(off, len, c) in &raw.bigrams.entries {
+            let bg = unsafe {
+                std::str::from_utf8_unchecked(
+                    &raw.bigrams.arena[off as usize..off as usize + len as usize],
+                )
+            };
+            let Some((prev_w, next_w)) = bg.split_once(' ') else {
+                continue;
+            };
+            let prev_id = if prev_w == "<s>" {
+                BOS_ID
+            } else {
+                let Some(id) = lower.index_of(prev_w) else {
+                    continue;
+                };
+                id
+            };
+            let next_id = if next_w == "<s>" {
+                BOS_ID
+            } else {
+                let Some(id) = lower.index_of(next_w) else {
+                    continue;
+                };
+                id
+            };
+            let prev_count = if prev_id == BOS_ID {
+                0
+            } else {
+                lower.entries[prev_id as usize].2
+            };
+            let denom = (if prev_count > 0 { prev_count } else { 50 } as f32) + 100.0;
+            let key = ((prev_id as u64) << 32) | (next_id as u64);
+            bigram_lp.push((key, (((c as f32) + 0.5) / denom).ln()));
         }
+        drop(raw.bigrams);
+        bigram_lp.sort_unstable_by_key(|&(k, _)| k);
+        bigram_lp.shrink_to_fit();
+
+        let mut char4 = raw.char4.0;
+        char4.sort_unstable_by_key(|&(k, _)| k);
+        char4.shrink_to_fit();
+
+        let mut char3 = raw.char3.0;
+        char3.sort_unstable_by_key(|&(k, _)| k);
+        char3.shrink_to_fit();
+
+        let mut lex_words: Vec<u32> = lower
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(_, len, c))| {
+                if c >= 3 && (2..=20).contains(&len) {
+                    let w = lower.word_at(idx);
+                    if w.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'') {
+                        return Some(idx as u32);
+                    }
+                }
+                None
+            })
+            .collect();
+        lex_words.sort_unstable_by(|&a, &b| {
+            let ca = lower.entries[a as usize].2;
+            let cb = lower.entries[b as usize].2;
+            cb.cmp(&ca)
+                .then_with(|| lower.word_at(a as usize).cmp(lower.word_at(b as usize)))
+        });
+        lex_words.shrink_to_fit();
 
         Self {
             word_lp,
-            lower_lp,
-            lower_counts,
+            lower,
             bigram_lp,
-            char4: raw.char4,
-            char3: raw.char3,
+            char4,
+            char3,
             log_tot,
             lex_words,
-            del1,
+            del1: std::sync::OnceLock::new(),
         }
+    }
+
+    fn del1_index(&self) -> &Del1Index {
+        self.del1
+            .get_or_init(|| Del1Index::build(&self.lower, &self.lex_words))
+    }
+
+    #[inline]
+    fn lookup_bigram(&self, prev_low: &str, next_low: &str) -> Option<f32> {
+        let prev_id = if prev_low == "<s>" {
+            BOS_ID
+        } else {
+            self.lower.index_of(prev_low)?
+        };
+        let next_id = if next_low == "<s>" {
+            BOS_ID
+        } else {
+            self.lower.index_of(next_low)?
+        };
+        let key = ((prev_id as u64) << 32) | (next_id as u64);
+        self.bigram_lp
+            .binary_search_by_key(&key, |&(k, _)| k)
+            .ok()
+            .map(|i| self.bigram_lp[i].1)
     }
 
     fn strip_word_core(word: &str) -> Option<&str> {
@@ -202,7 +626,7 @@ impl BigramLexiconLm {
     }
 
     fn lower_count(&self, w_low: &str) -> u32 {
-        self.lower_counts.get(w_low).copied().unwrap_or(0)
+        self.lower.get_count(w_low)
     }
 
     fn rescore_unigram(&self, w_low: &str, oov_pen: f32) -> f32 {
@@ -216,27 +640,24 @@ impl BigramLexiconLm {
     }
 
     fn rescore_bigram(&self, prev_low: &str, next_low: &str) -> f32 {
-        let key = format!("{prev_low} {next_low}");
-        self.bigram_lp
-            .get(&key)
-            .map_or(0.0, |&lp| (lp + 7.5).max(0.0))
+        self.lookup_bigram(prev_low, next_low)
+            .map_or(0.0, |lp| (lp + 7.5).max(0.0))
     }
 
     /// Generate up to `max_cands` corpus-attested edit-distance 1–2 & visual-confusion candidates.
     fn generate_candidates<'a>(&'a self, w_low: &str, allow_ed2: bool, max_cands: usize) -> Vec<&'a str> {
+        let del1 = self.del1_index();
         let mut seen: HashSet<&'a str> = HashSet::with_capacity(64);
         let insert_if_attested = |cand: &str, set: &mut HashSet<&'a str>| {
-            if let Some((w, &c)) = self.lower_counts.get_key_value(cand)
+            if let Some((w, c)) = self.lower.get_key_count(cand)
                 && c >= 3
             {
-                set.insert(w.as_str());
+                set.insert(w);
             }
         };
-        if let Some(bucket) = self.del1.get(w_low) {
-            for &wid in bucket {
-                seen.insert(self.lex_words[wid as usize].0.as_str());
-            }
-        }
+        del1.for_each_match(w_low, &self.lower, &self.lex_words, |w| {
+            seen.insert(w);
+        });
         let bytes = w_low.as_bytes();
         let mut d1_buf = String::with_capacity(w_low.len());
         let mut d2_buf = String::with_capacity(w_low.len());
@@ -247,11 +668,9 @@ impl BigramLexiconLm {
             d1_buf.push_str(&w_low[..i]);
             d1_buf.push_str(&w_low[i + 1..]);
             insert_if_attested(&d1_buf, &mut seen);
-            if let Some(bucket) = self.del1.get(&d1_buf) {
-                for &wid in bucket {
-                    seen.insert(self.lex_words[wid as usize].0.as_str());
-                }
-            }
+            del1.for_each_match(&d1_buf, &self.lower, &self.lex_words, |w| {
+                seen.insert(w);
+            });
             if allow_ed2 && bytes.len() >= 4 && seen_d1.insert(d1_buf.clone()) {
                 let d1_len = d1_buf.len();
                 for j in i..d1_len {
@@ -259,11 +678,9 @@ impl BigramLexiconLm {
                     d2_buf.push_str(&d1_buf[..j]);
                     d2_buf.push_str(&d1_buf[j + 1..]);
                     insert_if_attested(&d2_buf, &mut seen);
-                    if let Some(bucket) = self.del1.get(&d2_buf) {
-                        for &wid in bucket {
-                            seen.insert(self.lex_words[wid as usize].0.as_str());
-                        }
-                    }
+                    del1.for_each_match(&d2_buf, &self.lower, &self.lex_words, |w| {
+                        seen.insert(w);
+                    });
                 }
             }
         }
@@ -278,20 +695,16 @@ impl BigramLexiconLm {
                     alt.push_str(to);
                     alt.push_str(&w_low[idx + from.len()..]);
                     insert_if_attested(&alt, &mut seen);
-                    if let Some(bucket) = self.del1.get(&alt) {
-                        for &wid in bucket {
-                            seen.insert(self.lex_words[wid as usize].0.as_str());
-                        }
-                    }
+                    del1.for_each_match(&alt, &self.lower, &self.lex_words, |w| {
+                        seen.insert(w);
+                    });
                     for k in 0..alt.len() {
                         d1_buf.clear();
                         d1_buf.push_str(&alt[..k]);
                         d1_buf.push_str(&alt[k + 1..]);
-                        if let Some(bucket) = self.del1.get(&d1_buf) {
-                            for &wid in bucket {
-                                seen.insert(self.lex_words[wid as usize].0.as_str());
-                            }
-                        }
+                        del1.for_each_match(&d1_buf, &self.lower, &self.lex_words, |w| {
+                            seen.insert(w);
+                        });
                     }
                     pos = idx + 1;
                 }
@@ -313,22 +726,52 @@ impl BigramLexiconLm {
         let Some(core) = Self::strip_word_core(word) else {
             return 0.0;
         };
-        let cl = core.to_ascii_lowercase();
-        let uni = if let Some(&lp) = self.word_lp.get(core) {
+        let mut low_buf = [0u8; 64];
+        let low_heap;
+        let cl: &str = if core.len() <= low_buf.len() {
+            for (dst, &b) in low_buf.iter_mut().zip(core.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            unsafe { std::str::from_utf8_unchecked(&low_buf[..core.len()]) }
+        } else {
+            low_heap = core.to_ascii_lowercase();
+            &low_heap
+        };
+        let lower_c = self.lower.get_count(cl);
+        let uni = if let Some(lp) = self.word_lp.get(core) {
             1.65 + 0.14 * (lp + 12.0)
-        } else if let Some(&lp) = self.lower_lp.get(&cl) {
+        } else if lower_c > 0 {
+            let lp = ((lower_c as f32) + 1.0).ln() - self.log_tot;
             1.25 + 0.12 * (lp + 12.0)
         } else if cl.len() <= 2 {
             -0.8
         } else {
-            let padded = format!("^{cl}$");
-            let bytes = padded.as_bytes();
+            let mut pad_buf = [0u8; 66];
+            let mut pad_heap = Vec::new();
+            let bytes: &[u8] = if cl.len() + 2 <= pad_buf.len() {
+                pad_buf[0] = b'^';
+                pad_buf[1..1 + cl.len()].copy_from_slice(cl.as_bytes());
+                pad_buf[1 + cl.len()] = b'$';
+                &pad_buf[..cl.len() + 2]
+            } else {
+                pad_heap.reserve(cl.len() + 2);
+                pad_heap.push(b'^');
+                pad_heap.extend_from_slice(cl.as_bytes());
+                pad_heap.push(b'$');
+                &pad_heap
+            };
             let ng = (bytes.len().saturating_sub(3)).max(1);
             let mut gs = 0.0_f32;
             for i in 0..bytes.len().saturating_sub(3) {
-                let g4 = &padded[i..i + 4];
-                if let Some(&c4) = self.char4.get(g4) {
-                    let c3 = self.char3.get(&g4[..3]).copied().unwrap_or(c4);
+                let g4: [u8; 4] = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
+                if let Ok(idx4) = self.char4.binary_search_by_key(&g4, |&(k, _)| k) {
+                    let c4 = self.char4[idx4].1;
+                    let g3: [u8; 3] = [g4[0], g4[1], g4[2]];
+                    let c3 = self
+                        .char3
+                        .binary_search_by_key(&g3, |&(k, _)| k)
+                        .ok()
+                        .map_or(c4, |idx3| self.char3[idx3].1);
                     gs += ((c4 as f32 + 0.5) / (c3 as f32 + 5.0)).ln();
                 } else {
                     gs += -4.5;
@@ -337,15 +780,24 @@ impl BigramLexiconLm {
             ((gs / ng as f32) * 0.45).max(-2.2)
         };
 
-        let prev_key = prev_word
-            .and_then(Self::strip_word_core)
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| "<s>".to_string());
-        let bg_key = format!("{prev_key} {cl}");
+        let mut prev_buf = [0u8; 64];
+        let prev_heap;
+        let prev_key: &str = match prev_word.and_then(Self::strip_word_core) {
+            Some(s) if s.len() <= prev_buf.len() => {
+                for (dst, &b) in prev_buf.iter_mut().zip(s.as_bytes()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                unsafe { std::str::from_utf8_unchecked(&prev_buf[..s.len()]) }
+            }
+            Some(s) => {
+                prev_heap = s.to_ascii_lowercase();
+                &prev_heap
+            }
+            None => "<s>",
+        };
         let bi = self
-            .bigram_lp
-            .get(&bg_key)
-            .map_or(0.0, |&lp| ((lp + 7.5) * 0.28).max(0.0));
+            .lookup_bigram(prev_key, cl)
+            .map_or(0.0, |lp| ((lp + 7.5) * 0.28).max(0.0));
         uni + bi
     }
 }
@@ -1573,7 +2025,7 @@ impl HtrModel {
             return Err(format!("Invalid HTR model dimensions: d_model={d}, nhead={nhead}"));
         }
         let hd = d / nhead;
-        let rope = RopeTable::new(hd, 2048);
+        let rope = RopeTable::new(hd, 512);
         let mut char_to_id = HashMap::with_capacity(frec.header.vocab.len());
         for (idx, s) in frec.header.vocab.iter().enumerate() {
             if idx > 0 {
@@ -1690,9 +2142,16 @@ mod tests {
     use super::*;
 
     fn test_lm() -> BigramLexiconLm {
-        let mut words = HashMap::new();
-        let mut words_lower = HashMap::new();
-        for &(w, c) in &[
+        let flat = |pairs: &[(&str, u32)]| -> FlatCountMap {
+            let mut out = FlatCountMap::default();
+            for &(w, c) in pairs {
+                let off = out.arena.len() as u32;
+                out.arena.extend_from_slice(w.as_bytes());
+                out.entries.push((off, w.len() as u16, c));
+            }
+            out
+        };
+        let word_pairs = [
             ("the", 50_000u32),
             ("in", 25_000),
             ("and", 30_000),
@@ -1703,20 +2162,14 @@ mod tests {
             ("prisoner", 400),
             ("quickly", 700),
             ("famous", 900),
-        ] {
-            words.insert(w.to_string(), c);
-            words_lower.insert(w.to_string(), c);
-        }
-        let mut bigrams = HashMap::new();
-        bigrams.insert("the prisoner".to_string(), 120);
-        bigrams.insert("prisoner escaped".to_string(), 80);
+        ];
         BigramLexiconLm::from_raw(LmStatsRaw {
             total_words: 500_000,
-            words,
-            words_lower,
-            bigrams,
-            char4: HashMap::new(),
-            char3: HashMap::new(),
+            words: flat(&word_pairs),
+            words_lower: flat(&word_pairs),
+            bigrams: flat(&[("the prisoner", 120), ("prisoner escaped", 80)]),
+            char4: FixedNgramMap::default(),
+            char3: FixedNgramMap::default(),
         })
     }
 

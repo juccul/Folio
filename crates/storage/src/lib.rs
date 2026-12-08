@@ -61,6 +61,18 @@ pub struct Delta {
     pub journal: Vec<JournalEvent>,
 }
 impl Delta {
+    pub fn metadata_only(doc: &Document) -> Self {
+        Self {
+            authoritative: false,
+            page_structure_changed: false,
+            page_ids: vec![],
+            metadata_changed: false,
+            journal: vec![],
+            metadata: doc.metadata.clone(),
+            pages: vec![],
+            objects: vec![],
+        }
+    }
     pub fn full(doc: &Document) -> Self {
         let mut delta = Self::from_document(
             doc,
@@ -114,46 +126,50 @@ impl Delta {
         mut text: impl FnMut(&Page) -> String,
     ) -> Self {
         let mut objects = Vec::new();
-        let mut last_page = None;
-        let mut page_index = None;
+        let mut last_page: Option<(Id, Option<(usize, &Page)>)> = None;
+        let mut page_index: Option<std::collections::HashMap<Id, (usize, &Page), intern::FxBuildHasher>> = None;
         let mut searched = 0;
-        let mut page = |id| {
-            if let Some((previous, page)) = last_page
+        let mut page = |id| -> Option<(usize, &Page)> {
+            if let Some((previous, found)) = last_page
                 && previous == id
             {
-                return page;
+                return found;
             }
             // Cache a repeated page without allocating an index. Build the
             // index only after linear lookups have visited a document's worth
             // of pages, keeping small edits near the start inexpensive.
-            let page = if page_index.is_some() || searched >= doc.pages.len() {
+            let found = if page_index.is_some() || searched >= doc.pages.len() {
                 page_index
                     .get_or_insert_with(|| {
-                        doc.pages
-                            .iter()
-                            .map(|page| (page.id, page))
-                            .collect::<std::collections::HashMap<_, _>>()
+                        let mut map = std::collections::HashMap::with_capacity_and_hasher(
+                            doc.pages.len(),
+                            Default::default(),
+                        );
+                        for (idx, p) in doc.pages.iter().enumerate() {
+                            map.insert(p.id, (idx, p));
+                        }
+                        map
                     })
                     .get(&id)
                     .copied()
             } else {
                 let found = doc.pages.iter().enumerate().find(|(_, page)| page.id == id);
                 searched += found.map_or(doc.pages.len(), |(index, _)| index + 1);
-                found.map(|(_, page)| page)
+                found
             };
-            last_page = Some((id, page));
-            page
+            last_page = Some((id, found));
+            found
         };
         for c in &cmd.changes {
             match c {
                 Change::Object { page: pid, id, .. } => objects.push(ObjectWrite {
                     page: *pid,
                     id: *id,
-                    value: page(*pid).and_then(|p| p.objects.get(id).cloned()),
+                    value: page(*pid).and_then(|(_, p)| p.objects.get(id).cloned()),
                 }),
                 Change::Page { before, after, .. } => {
                     for changed in before.iter().chain(after.iter()) {
-                        if let Some(p) = page(changed.id) {
+                        if let Some((_, p)) = page(changed.id) {
                             for o in p.objects.values() {
                                 objects.push(ObjectWrite {
                                     page: p.id,
@@ -180,20 +196,22 @@ impl Delta {
         // and commands can touch one object more than once. Persist its final
         // document value once per (page, id) rather than writing it repeatedly.
         if objects.len() > 1 {
-            let mut written = std::collections::HashSet::with_capacity(objects.len());
+            let mut written: std::collections::HashSet<(Id, Id), intern::FxBuildHasher> =
+                std::collections::HashSet::with_capacity_and_hasher(objects.len(), Default::default());
             objects.retain(|write| written.insert((write.page, write.id)));
         }
-        let touched = cmd
-            .changes
-            .iter()
-            .filter_map(|c| match c {
+        let mut touched: std::collections::HashSet<Id, intern::FxBuildHasher> = Default::default();
+        for c in &cmd.changes {
+            match c {
                 Change::Object { page, .. }
                 | Change::Properties { page, .. }
                 | Change::Groups { page, .. }
-                | Change::InkText { page, .. } => Some(*page),
-                _ => None,
-            })
-            .collect::<std::collections::HashSet<_>>();
+                | Change::InkText { page, .. } => {
+                    touched.insert(*page);
+                }
+                _ => {}
+            }
+        }
         let metadata_changed = cmd
             .changes
             .iter()
@@ -222,12 +240,12 @@ impl Delta {
             metadata_changed,
             journal: vec![],
         };
-        for (position, p) in doc
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| all_pages || touched.contains(&p.id))
+        if !all_pages
+            && touched.len() == 1
+            && let Some((_, Some((position, p)))) = last_page
+            && touched.contains(&p.id)
         {
+            // O(1) fast path: single touched page already located in `last_page`.
             delta.pages.push(PageHeader {
                 ink_text: p.ink_text.clone(),
                 id: p.id,
@@ -238,6 +256,24 @@ impl Delta {
                 groups: p.groups.clone(),
                 text: text(p),
             });
+        } else if all_pages || !touched.is_empty() {
+            for (position, p) in doc.pages.iter().enumerate() {
+                if all_pages || touched.contains(&p.id) {
+                    delta.pages.push(PageHeader {
+                        ink_text: p.ink_text.clone(),
+                        id: p.id,
+                        properties: p.properties.clone(),
+                        position,
+                        revision: p.revision,
+                        order: p.order.clone(),
+                        groups: p.groups.clone(),
+                        text: text(p),
+                    });
+                    if !all_pages && delta.pages.len() == touched.len() {
+                        break;
+                    }
+                }
+            }
         }
         if !page_structure_changed {
             delta.page_ids = delta.pages.iter().map(|p| p.id).collect();
@@ -290,15 +326,19 @@ impl Store {
         let mut conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-4000; PRAGMA journal_size_limit=8388608;",
         )?;
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;");
+        }
         if version > 6 {
             return Err(Error::Invalid(format!(
                 "Database version {version} is newer than this application"
             )));
         }
-        conn.execute_batch("BEGIN IMMEDIATE;
+        if version < 6 {
+            conn.execute_batch("BEGIN IMMEDIATE;
    CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,metadata TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY,note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,position INTEGER NOT NULL,header TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY,page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,data TEXT NOT NULL);
@@ -311,12 +351,28 @@ impl Store {
    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,data TEXT NOT NULL);
    CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(note_id UNINDEXED,page_id UNINDEXED,title,tags,body,tokenize='unicode61 remove_diacritics 2');
    COMMIT;")?;
-        read_ahead_for_integrity(&path);
-        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if check != "ok" {
-            return Err(Error::Invalid(format!(
-                "Database integrity check failed: {check}. Recovery snapshots are next to the database."
-            )));
+        }
+        let wal_nonempty = {
+            let mut wal = path.as_os_str().to_os_string();
+            wal.push("-wal");
+            std::fs::metadata(PathBuf::from(wal)).is_ok_and(|m| m.len() > 0)
+        };
+        if version < 6 || wal_nonempty {
+            read_ahead_for_integrity(&path);
+            let check: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+            if check != "ok" {
+                return Err(Error::Invalid(format!(
+                    "Database integrity check failed: {check}. Recovery snapshots are next to the database."
+                )));
+            }
+        } else {
+            // Fast root-page sanity check on cleanly checkpointed current-schema DBs.
+            let _: Option<i64> = conn
+                .query_row("SELECT 1 FROM settings LIMIT 1", [], |r| r.get(0))
+                .optional()?;
+            let _: Option<i64> = conn
+                .query_row("SELECT 1 FROM notes LIMIT 1", [], |r| r.get(0))
+                .optional()?;
         }
         if version < 3 {
             // Recognition is retired. Rebuild only the derived search index;
@@ -328,22 +384,17 @@ impl Store {
                 let mut pages = tx.prepare(
                     "SELECT p.id,p.note_id,p.header,n.metadata FROM pages p JOIN notes n ON n.id=p.note_id",
                 )?;
-                let rows = pages.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?;
+                let mut page_rows = pages.query([])?;
                 let mut objects = tx.prepare("SELECT data FROM objects WHERE page_id=?1")?;
-                for row in rows {
-                    let (page, note, header, metadata) = row?;
+                while let Some(row) = page_rows.next()? {
+                    let page = row.get::<_, String>(0)?;
+                    let note = row.get::<_, String>(1)?;
+                    let header = binary::decode_page_header_ref(row.get_ref(2)?)?;
+                    let metadata = row.get::<_, String>(3)?;
                     let metadata: NoteMetadata = serde_json::from_str(&metadata)?;
                     if metadata.trashed {
                         continue;
                     }
-                    let header: PageHeader = serde_json::from_str(&header)?;
                     let mut text = std::collections::HashMap::new();
                     let mut obj_rows = objects.query([&page])?;
                     while let Some(obj_row) = obj_rows.next()? {
@@ -384,7 +435,6 @@ impl Store {
             tx.pragma_update(None, "user_version", 6)?;
             tx.commit()?;
         }
-        let _ = conn.execute_batch("PRAGMA shrink_memory;");
         Ok(Self {
             connection: conn,
             path,
@@ -439,30 +489,34 @@ impl Store {
         let mut interner = intern::StrokeInterner::default();
         let tx = self.connection.unchecked_transaction()?;
         let note_str = note.to_string();
-        let header: Option<String> = if let Some(cover_id) = cover {
-            tx.query_row(
+        let header: Option<PageHeader> = if let Some(cover_id) = cover {
+            let mut stmt = tx.prepare_cached(
                 "SELECT header FROM pages WHERE note_id=?1 AND id=?2 LIMIT 1",
-                params![&note_str, cover_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?
+            )?;
+            let mut rows = stmt.query(params![&note_str, cover_id.to_string()])?;
+            match rows.next()? {
+                Some(row) => Some(binary::decode_page_header_ref(row.get_ref(0)?)?),
+                None => None,
+            }
         } else {
             None
         };
-        let header: Option<String> = match header {
+        let header: Option<PageHeader> = match header {
             Some(header) => Some(header),
-            None => tx
-                .query_row(
+            None => {
+                let mut stmt = tx.prepare_cached(
                     "SELECT header FROM pages WHERE note_id=?1 ORDER BY position LIMIT 1",
-                    [&note_str],
-                    |r| r.get(0),
-                )
-                .optional()?,
+                )?;
+                let mut rows = stmt.query([&note_str])?;
+                match rows.next()? {
+                    Some(row) => Some(binary::decode_page_header_ref(row.get_ref(0)?)?),
+                    None => None,
+                }
+            }
         };
         let Some(header) = header else {
             return Ok(None);
         };
-        let header: PageHeader = serde_json::from_str(&header)?;
         let count = tx.query_row(
             "SELECT count(*) FROM pages WHERE note_id=?1",
             [&note_str],
@@ -520,9 +574,10 @@ impl Store {
         let mut pages = Vec::new();
         let mut q = self
             .connection
-            .prepare("SELECT header FROM pages WHERE note_id=?1 ORDER BY position")?;
-        for row in q.query_map([&note_str], |r| r.get::<_, String>(0))? {
-            let mut h: PageHeader = serde_json::from_str(&row?)?;
+            .prepare_cached("SELECT header FROM pages WHERE note_id=?1 ORDER BY position")?;
+        let mut header_rows = q.query([&note_str])?;
+        while let Some(row) = header_rows.next()? {
+            let mut h = binary::decode_page_header_ref(row.get_ref(0)?)?;
             h.order.shrink_to_fit();
             h.ink_text.shrink_to_fit();
             h.groups.shrink_to_fit();
@@ -537,7 +592,7 @@ impl Store {
             });
         }
         pages.shrink_to_fit();
-        let page_indices: std::collections::HashMap<_, _> = pages
+        let page_indices: std::collections::HashMap<Id, usize, intern::FxBuildHasher> = pages
             .iter()
             .enumerate()
             .map(|(index, page)| (page.id, index))
@@ -547,14 +602,25 @@ impl Store {
             "SELECT o.page_id, o.data FROM objects o JOIN pages p ON p.id=o.page_id WHERE p.note_id=?1",
         )?;
         let mut obj_rows = object_query.query([&note_str])?;
+        let mut last_page_str = String::new();
+        let mut last_page_idx: Option<usize> = None;
         while let Some(obj_row) = obj_rows.next()? {
             let page_id_str = obj_row
                 .get_ref(0)?
                 .as_str()
                 .map_err(|_| Error::Invalid("Invalid object page ID".into()))?;
-            let page_id = Id::parse_str(page_id_str)
-                .map_err(|_| Error::Invalid("Invalid object page ID".into()))?;
-            if let Some(&idx) = page_indices.get(&page_id) {
+            let idx_opt = if page_id_str == last_page_str {
+                last_page_idx
+            } else {
+                let page_id = Id::parse_str(page_id_str)
+                    .map_err(|_| Error::Invalid("Invalid object page ID".into()))?;
+                let idx = page_indices.get(&page_id).copied();
+                last_page_str.clear();
+                last_page_str.push_str(page_id_str);
+                last_page_idx = idx;
+                idx
+            };
+            if let Some(idx) = idx_opt {
                 let mut o = binary::decode_object_ref(obj_row.get_ref(1)?)?;
                 interner.object(&mut o);
                 pages[idx].objects.insert(o.id(), Arc::new(o));
@@ -562,8 +628,8 @@ impl Store {
         }
         let mut drafts = self
             .connection
-            .prepare("SELECT page_id,data FROM drafts WHERE note_id=?1")?;
-        let mut draft_rows = drafts.query([id.to_string()])?;
+            .prepare_cached("SELECT page_id,data FROM drafts WHERE note_id=?1")?;
+        let mut draft_rows = drafts.query([&note_str])?;
         while let Some(row) = draft_rows.next()? {
             let page_id = row.get::<_, String>(0)?;
             let mut o = binary::decode_object_ref(row.get_ref(1)?)?;
@@ -613,17 +679,14 @@ impl Store {
             "INSERT INTO notes VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata",
             params![note, serde_json::to_string(&delta.metadata)?],
         )?;
-        let page_ids = delta
-            .page_ids
-            .iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>();
+        let page_ids: std::collections::HashSet<Id, intern::FxBuildHasher> =
+            delta.page_ids.iter().copied().collect();
         // Ordinary object/property edits cannot delete pages. Reconcile page
         // identities only for structural/full snapshots, avoiding a database
         // scan of every page on every stroke in a long document.
         if delta.page_structure_changed {
             let current = {
-                let mut q = tx.prepare("SELECT id FROM pages WHERE note_id=?1")?;
+                let mut q = tx.prepare_cached("SELECT id FROM pages WHERE note_id=?1")?;
                 q.query_map([&note], |r| r.get::<_, String>(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?
             };
@@ -638,43 +701,60 @@ impl Store {
                 }
             }
         }
+        let mut page_id_buf = [0u8; 36];
         for p in &delta.pages {
+            let pid: &str = p.id.hyphenated().encode_lower(&mut page_id_buf);
+            let encoded_header = binary::encode_page_header(p)?;
             execute_cached(
                 &tx,
                 "INSERT INTO pages VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET position=excluded.position,header=excluded.header",
-                params![
-                    p.id.to_string(),
-                    note,
-                    p.position as i64,
-                    serde_json::to_string(p)?
-                ],
+                params![pid, note, p.position as i64, encoded_header],
             )?;
-        }
-        for p in &delta.pages {
             execute_cached(
                 &tx,
                 "INSERT OR IGNORE INTO search_entries(page_id) VALUES(?1)",
-                [p.id.to_string()],
+                [pid],
             )?;
         }
-        for o in &delta.objects {
-            if !page_ids.contains(&o.page) {
-                continue;
-            }
-            execute_cached(&tx, "DELETE FROM drafts WHERE id=?1", [o.id.to_string()])?;
-            if let Some(value) = &o.value {
-                let encoded = binary::encode_object(value)?;
-                execute_cached(
-                    &tx,
-                    "INSERT INTO objects VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET page_id=excluded.page_id,data=excluded.data",
-                    params![o.id.to_string(), o.page.to_string(), encoded],
-                )?;
-            } else {
-                execute_cached(
-                    &tx,
-                    "DELETE FROM objects WHERE id=?1 AND page_id=?2",
-                    params![o.id.to_string(), o.page.to_string()],
-                )?;
+        if !delta.objects.is_empty() {
+            let has_drafts: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM drafts WHERE note_id=?1 LIMIT 1)",
+                [&note],
+                |r| r.get(0),
+            )?;
+            let mut obj_id_buf = [0u8; 36];
+            let mut cached_page_id: Option<Id> = None;
+            let mut cached_page_buf = [0u8; 36];
+            let mut cached_page_len = 0usize;
+            for o in &delta.objects {
+                if !page_ids.contains(&o.page) {
+                    continue;
+                }
+                let oid: &str = o.id.hyphenated().encode_lower(&mut obj_id_buf);
+                if has_drafts {
+                    execute_cached(&tx, "DELETE FROM drafts WHERE id=?1", [oid])?;
+                }
+                if cached_page_id != Some(o.page) {
+                    cached_page_len = o.page.hyphenated().encode_lower(&mut cached_page_buf).len();
+                    cached_page_id = Some(o.page);
+                }
+                let pid = std::str::from_utf8(&cached_page_buf[..cached_page_len]).unwrap();
+                if let Some(value) = &o.value {
+                    binary::encode_object_with(value, |encoded| {
+                        execute_cached(
+                            &tx,
+                            "INSERT INTO objects VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET page_id=excluded.page_id,data=excluded.data",
+                            params![oid, pid, encoded],
+                        )?;
+                        Ok(())
+                    })?;
+                } else {
+                    execute_cached(
+                        &tx,
+                        "DELETE FROM objects WHERE id=?1 AND page_id=?2",
+                        params![oid, pid],
+                    )?;
+                }
             }
         }
         if delta.authoritative {
@@ -837,13 +917,16 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn setting<T: for<'a> Deserialize<'a>>(&self, key: &str) -> Result<Option<T>> {
-        let s: Option<String> = self
+    pub fn setting_raw(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
             .connection
             .query_row("SELECT data FROM settings WHERE key=?1", [key], |r| {
                 r.get(0)
             })
-            .optional()?;
+            .optional()?)
+    }
+    pub fn setting<T: for<'a> Deserialize<'a>>(&self, key: &str) -> Result<Option<T>> {
+        let s = self.setting_raw(key)?;
         Ok(s.map(|s| serde_json::from_str(&s)).transpose()?)
     }
     pub fn save_setting(&self, key: &str, data: &str) -> Result<()> {
@@ -878,6 +961,32 @@ impl Store {
         self.connection
             .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
         Ok(backup)
+    }
+    /// Write a gzip-compressed recovery snapshot for background checkpoints,
+    /// cutting snapshot disk footprint ~4x-8x while `recovery::recover` reads
+    /// both `.sqlite3.gz` and legacy uncompressed `.sqlite3` snapshots.
+    pub fn checkpoint_compressed(&self) -> Result<PathBuf> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let raw = self.checkpoint()?;
+        let gz_path = PathBuf::from(format!("{}.gz", raw.display()));
+        let tmp_gz = PathBuf::from(format!("{}.gz.part", raw.display()));
+        let compress = (|| -> std::io::Result<()> {
+            let mut input = std::fs::File::open(&raw)?;
+            let output = std::fs::File::create(&tmp_gz)?;
+            let mut enc = GzEncoder::new(std::io::BufWriter::new(output), Compression::fast());
+            std::io::copy(&mut input, &mut enc)?;
+            enc.finish()?.flush()?;
+            std::fs::rename(&tmp_gz, &gz_path)?;
+            Ok(())
+        })();
+        if compress.is_ok() {
+            let _ = std::fs::remove_file(&raw);
+            Ok(gz_path)
+        } else {
+            let _ = std::fs::remove_file(&tmp_gz);
+            Ok(raw)
+        }
     }
 }
 #[derive(Debug)]
@@ -1059,7 +1168,7 @@ impl Persistence {
                                 pending_settings = None;
                             }
                         }
-                        Work::Checkpoint => match store.checkpoint() {
+                        Work::Checkpoint => match store.checkpoint_compressed() {
                             Ok(path) => {
                                 prune_checkpoints(&path);
                                 last_checkpoint = std::time::Instant::now();
@@ -1109,6 +1218,9 @@ impl Persistence {
                                     "Some notes still need a successful recovery save".into()
                                 }))
                             };
+                            if result.is_ok() {
+                                let _ = store.connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                            }
                             let _ = reply.send(result);
                         }
                         Work::Stop => break,
@@ -1123,7 +1235,7 @@ impl Persistence {
                                 queued_work = Some(next);
                             }
                             Err(mpsc::TryRecvError::Empty) => {
-                                if let Ok(path) = store.checkpoint() {
+                                if let Ok(path) = store.checkpoint_compressed() {
                                     prune_checkpoints(&path);
                                 }
                                 last_checkpoint = std::time::Instant::now();
@@ -1131,6 +1243,12 @@ impl Persistence {
                             Err(mpsc::TryRecvError::Disconnected) => break,
                         }
                     }
+                }
+                // Truncate WAL and incrementally reclaim freed pages on clean shutdown.
+                if failed.is_empty() {
+                    let _ = store.connection.execute_batch(
+                        "PRAGMA incremental_vacuum(64); PRAGMA wal_checkpoint(TRUNCATE);",
+                    );
                 }
             })
             .expect("start storage worker");
@@ -1226,12 +1344,13 @@ fn prune_checkpoints(newest: &Path) {
             .map(|e| e.path())
             .filter(|p| {
                 p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
-                    s.starts_with(&format!("{stem}.recovery-")) && s.ends_with(".sqlite3")
+                    s.starts_with(&format!("{stem}.recovery-"))
+                        && (s.ends_with(".sqlite3") || s.ends_with(".sqlite3.gz"))
                 })
             })
             .collect();
         snapshots.sort();
-        let remove = snapshots.len().saturating_sub(3);
+        let remove = snapshots.len().saturating_sub(2);
         for p in snapshots.into_iter().take(remove) {
             let _ = std::fs::remove_file(p);
         }
@@ -1954,7 +2073,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(stored_blob.starts_with(b"FLS1"));
+        assert!(stored_blob.starts_with(b"FLS2"));
         assert!(
             binary::decode_object_value(rusqlite::types::Value::Blob(
                 stored_blob[..stored_blob.len() - 1].to_vec()
