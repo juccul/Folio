@@ -261,6 +261,43 @@ fn attach_thumbnail_image(
 }
 
 impl NotesView {
+    /// Render a sidebar thumbnail for an unannotated PDF page directly from the
+    /// in-memory streaming PDF cache, avoiding 2400px PNG writes while scrolling.
+    pub(super) fn pdf_sidebar_thumbnail(
+        &self,
+        page: &Page,
+        pdf: &folio_document::PdfBackground,
+        width: f32,
+        max_height: f32,
+    ) -> Div {
+        let theme = Theme::new(&self.controller.settings);
+        let palette = theme.canvas_for_page(&page.properties);
+        let corner = (theme.radius - 1.).max(0.);
+        let aspect = page.properties.width / page.properties.height.max(1.);
+        let image = self.painter.pdf_image(&self.controller.assets, pdf);
+        let paper = image.is_none().then_some(palette.paper);
+        let frame = thumbnail_frame(width, max_height, aspect, corner, paper);
+        if let Some(image) = image {
+            attach_thumbnail_image(frame, image, corner, theme.dark)
+        } else {
+            let unavailable = self
+                .painter
+                .pdf_preview_error(&self.controller.assets, pdf)
+                .is_some();
+            frame.child(
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(rgb(palette.foreground))
+                    .child(if unavailable {
+                        "Preview unavailable"
+                    } else {
+                        "Rendering preview…"
+                    }),
+            )
+        }
+    }
+
     pub(super) fn cached_cover_thumbnail(
         &mut self,
         note: &folio_document::NoteMetadata,

@@ -1244,6 +1244,8 @@ impl NotesView {
                 alpha.pages,
                 panel,
             ));
+        } else {
+            self.painter.sync_pdf_thumbnails(Vec::new(), 384);
         }
         workspace = workspace.child(center);
         if self.controller.math_session.is_some() {
@@ -1411,14 +1413,25 @@ impl NotesView {
         )
     }
     fn preview_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let message = self.controller.page_preview_error()?;
+        let message = self
+            .controller
+            .page_preview_error()
+            .map(str::to_owned)
+            .or_else(|| {
+                let pdf = self.controller.page().properties.pdf.as_ref()?;
+                self.painter
+                    .pdf_preview_error(&self.controller.assets, pdf)
+            })?;
         Some(
             notice_row(format!("Preview unavailable: {message}")).child(self.button(
                 "retry-page-preview",
                 "Retry preview",
                 false,
                 cx,
-                |this, _, _| this.controller.retry_previews(),
+                |this, _, _| {
+                    this.controller.retry_previews();
+                    this.painter.retry_pdf_previews();
+                },
             )),
         )
     }

@@ -222,10 +222,15 @@ pub struct Painter {
     dot_tile: Option<CachedDotTile>,
     rasters: HashMap<Id, CachedRaster>,
     raster_pending: HashMap<Id, RasterRequest>,
-    backgrounds: HashMap<String, ImageSource>,
+    pdf_cache: super::pdf_cache::PdfCache,
     pdf_view: Option<(Id, Id, Transform, Size<Pixels>)>,
     pdf_moved: Option<std::time::Instant>,
     pdf_idle_repaint: bool,
+    pdf_scroll_note: Option<Id>,
+    pdf_scroll_y: Option<f32>,
+    pdf_scroll_time: Option<std::time::Instant>,
+    pdf_scroll_velocity: f32,
+    pdf_scroll_dir: i8,
     page: Option<Id>,
     active_id: Option<Id>,
     active_chunks: Vec<Path<Pixels>>,
@@ -247,6 +252,9 @@ pub struct Painter {
 }
 /// How long the zoom must rest before ink is rasterized at the new scale.
 const ZOOM_SETTLE: std::time::Duration = std::time::Duration::from_millis(140);
+/// How long scrolling/zooming must rest before upgrading visible PDF pages
+/// beyond the fast scroll tier to full screen-matched sharpness.
+const PDF_SHARP_SETTLE: std::time::Duration = std::time::Duration::from_millis(65);
 /// Uncached strokes tessellated per page and frame. The rest stay hidden for
 /// a frame or two instead of stalling the frame while their images render.
 const TESSELLATION_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
@@ -626,14 +634,43 @@ fn visible_page_range(
 }
 impl Painter {
     /// Whether rasterization started for the visible pages is still running.
-    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<NotesView>) {
-        for source in self.backgrounds.values() {
-            Self::release_background(source, window, cx);
-        }
+    pub(super) fn clear(&mut self, window: &mut Window, _cx: &mut Context<NotesView>) {
+        let mut pdf_cache = std::mem::take(&mut self.pdf_cache);
+        pdf_cache.clear();
         self.clear_page(window);
+        self.pdf_cache = pdf_cache;
     }
-    fn release_background(source: &ImageSource, _: &mut Window, _: &mut Context<NotesView>) {
-        source.forget();
+    pub(super) fn pdf_image(
+        &self,
+        assets: &std::path::Path,
+        pdf: &folio_document::PdfBackground,
+    ) -> Option<Arc<RenderImage>> {
+        self.pdf_cache.get(&super::pdf_cache::PdfPageKey {
+            assets: assets.to_path_buf(),
+            asset: pdf.asset.clone(),
+            page: pdf.page,
+        })
+    }
+    pub(super) fn sync_pdf_thumbnails(
+        &mut self,
+        keys: Vec<super::pdf_cache::PdfPageKey>,
+        edge: u32,
+    ) {
+        self.pdf_cache.sync_thumbnails(keys, edge);
+    }
+    pub(super) fn pdf_preview_error(
+        &self,
+        assets: &std::path::Path,
+        pdf: &folio_document::PdfBackground,
+    ) -> Option<String> {
+        self.pdf_cache.error_for(&super::pdf_cache::PdfPageKey {
+            assets: assets.to_path_buf(),
+            asset: pdf.asset.clone(),
+            page: pdf.page,
+        })
+    }
+    pub(super) fn retry_pdf_previews(&mut self) {
+        self.pdf_cache.retry_failed();
     }
     fn clear_page(&mut self, window: &mut Window) {
         for painter in self.pages.values_mut() {
@@ -717,10 +754,7 @@ impl Painter {
         } else {
             vec![(active, viewport)]
         };
-        let ids = frames
-            .iter()
-            .map(|(i, _)| controller.session().document.pages[*i].id)
-            .collect::<HashSet<_>>();
+        let now = std::time::Instant::now();
         let view = (
             controller.active,
             session.page().id,
@@ -729,12 +763,10 @@ impl Painter {
         );
         if self.pdf_view != Some(view) {
             self.pdf_view = Some(view);
-            self.pdf_moved = Some(std::time::Instant::now());
+            self.pdf_moved = Some(now);
         }
-        let settled = self
-            .pdf_moved
-            .is_some_and(|last| last.elapsed() >= std::time::Duration::from_millis(180));
-        let now = std::time::Instant::now();
+        let pdf_elapsed = self.pdf_moved.map(|last| now.saturating_duration_since(last));
+        let settled = pdf_elapsed.is_some_and(|elapsed| elapsed >= PDF_SHARP_SETTLE);
         if viewport.zoom != self.zoom_seen {
             self.zoom_seen = viewport.zoom;
             self.zoom_moved = Some(now);
@@ -762,19 +794,17 @@ impl Painter {
             })
             .detach();
         }
-        if !settled
-            && !self.pdf_idle_repaint
-            && frames
-                .iter()
-                .any(|(index, _)| session.document.pages[*index].properties.pdf.is_some())
-        {
+        let has_visible_pdf = frames
+            .iter()
+            .any(|(index, _)| session.document.pages[*index].properties.pdf.is_some());
+        if !settled && !self.pdf_idle_repaint && has_visible_pdf {
             self.pdf_idle_repaint = true;
+            let wait = PDF_SHARP_SETTLE.saturating_sub(pdf_elapsed.unwrap_or_default())
+                + std::time::Duration::from_millis(8);
             // Movement itself can be the last frame. Ensure sharp previews are
-            // requested after it stops, even with no other background work.
+            // requested promptly after it stops, even with no other background work.
             cx.spawn(async move |view, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(200))
-                    .await;
+                cx.background_executor().timer(wait).await;
                 let _ = view.update(cx, |view, cx| {
                     view.painter.pdf_idle_repaint = false;
                     cx.notify();
@@ -782,10 +812,150 @@ impl Painter {
             })
             .detach();
         }
-        // Prepare visible PDFs first, then one neighbor on either side. Waiting
-        // until a page is painted starts both Poppler and PNG decoding too late
-        // for continuous scrolling; keeping only immediate neighbors bounded
-        // prevents multi-page PDF sessions from holding excessive decoded PNGs.
+        // Track continuous vertical scroll velocity and direction (in pages/sec)
+        // so PDF lookahead streams ahead of motion and adapts resolution under
+        // fast flings. Only decay velocity by wall-clock idle time so background
+        // image-ready repaints do not dampen an active scroll.
+        if let Some(stack) = &stack {
+            let center_y = viewport
+                .to_document(DocPoint::new(width / 2., height / 2.))
+                .y
+                + stack.frame(active).min.y;
+            let stride = (stack.frame(active).height() + PageStack::GAP).max(1.);
+            if self.pdf_scroll_note == Some(controller.active)
+                && let (Some(prev_y), Some(prev_time)) = (self.pdf_scroll_y, self.pdf_scroll_time)
+            {
+                let dt = now.saturating_duration_since(prev_time).as_secs_f32();
+                let delta_pages = (center_y - prev_y) / stride;
+                if delta_pages.abs() > 0.002 {
+                    let step_dt = dt.max(0.004);
+                    let instant_v = delta_pages / step_dt;
+                    self.pdf_scroll_velocity = if dt < 0.3 {
+                        self.pdf_scroll_velocity * 0.55 + instant_v * 0.45
+                    } else {
+                        instant_v.clamp(-120., 120.)
+                    };
+                    self.pdf_scroll_dir = if delta_pages > 0. { 1 } else { -1 };
+                    self.pdf_scroll_y = Some(center_y);
+                    self.pdf_scroll_time = Some(now);
+                } else if dt >= 0.14 {
+                    self.pdf_scroll_velocity = 0.;
+                }
+            } else {
+                self.pdf_scroll_note = Some(controller.active);
+                self.pdf_scroll_velocity = 0.;
+                self.pdf_scroll_dir = 0;
+                self.pdf_scroll_y = Some(center_y);
+                self.pdf_scroll_time = Some(now);
+            }
+        } else {
+            self.pdf_scroll_velocity = 0.;
+            self.pdf_scroll_dir = 0;
+            self.pdf_scroll_y = None;
+            self.pdf_scroll_time = None;
+        }
+        if settled {
+            self.pdf_scroll_velocity = 0.;
+        }
+        // Build the priority PDF viewport & directional lookahead plan. Pages
+        // render directly to in-memory RGBA via streaming `pdftoppm` batches.
+        let mut visible_pdf: Vec<(f32, super::pdf_cache::PdfPageKey)> = Vec::new();
+        let mut max_screen_px = 0_f32;
+        let scale = window.scale_factor().max(0.5);
+        for &(index, local) in &frames {
+            let page = &session.document.pages[index];
+            let Some(pdf) = &page.properties.pdf else {
+                continue;
+            };
+            max_screen_px = max_screen_px.max(
+                page.properties.width.max(page.properties.height) * viewport.zoom * scale,
+            );
+            let center_screen_y = local
+                .to_screen(DocPoint::new(
+                    page.properties.width / 2.,
+                    page.properties.height / 2.,
+                ))
+                .y;
+            let dist = (center_screen_y - height / 2.).abs();
+            visible_pdf.push((
+                dist,
+                super::pdf_cache::PdfPageKey {
+                    assets: controller.assets.clone(),
+                    asset: pdf.asset.clone(),
+                    page: pdf.page,
+                },
+            ));
+        }
+        visible_pdf.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let visible_keys: Vec<super::pdf_cache::PdfPageKey> =
+            visible_pdf.into_iter().map(|(_, k)| k).collect();
+        let sharp_edge = super::pdf_cache::quantize_sharp_edge(max_screen_px);
+        let speed = self.pdf_scroll_velocity.abs();
+        let (scroll_edge, ahead, behind, chunk_size, fast_moving) = if speed >= 45. {
+            (360u32.min(sharp_edge), 32usize, 4usize, 8u32, true)
+        } else if speed >= 15. {
+            (560u32.min(sharp_edge), 24usize, 4usize, 6u32, true)
+        } else if speed >= 4. {
+            (760u32.min(sharp_edge), 16usize, 4usize, 6u32, false)
+        } else if self.pdf_scroll_dir == 0 {
+            (960u32.min(sharp_edge), 8usize, 8usize, 4u32, false)
+        } else {
+            (960u32.min(sharp_edge), 12usize, 4usize, 4u32, false)
+        };
+        let mut lookahead_keys = Vec::new();
+        if !visible_keys.is_empty()
+            && let Some(stack) = &stack
+            && let (Some((first_page, _)), Some((last_page, _))) =
+                (stack.pages.first(), stack.pages.last())
+        {
+            let first_vis = frames.iter().map(|(i, _)| *i).min().unwrap_or(active);
+            let last_vis = frames.iter().map(|(i, _)| *i).max().unwrap_or(active);
+            let mut push_index = |index: usize| {
+                if let Some(pdf) = &session.document.pages[index].properties.pdf {
+                    let key = super::pdf_cache::PdfPageKey {
+                        assets: controller.assets.clone(),
+                        asset: pdf.asset.clone(),
+                        page: pdf.page,
+                    };
+                    if !visible_keys.contains(&key) && !lookahead_keys.contains(&key) {
+                        lookahead_keys.push(key);
+                    }
+                }
+            };
+            let forward_end = last_vis.saturating_add(ahead).min(*last_page);
+            let backward_start = first_vis.saturating_sub(behind).max(*first_page);
+            let rev_ahead_start = first_vis.saturating_sub(ahead).max(*first_page);
+            let rev_behind_end = last_vis.saturating_add(behind).min(*last_page);
+            if self.pdf_scroll_dir >= 0 {
+                for index in last_vis.saturating_add(1)..=forward_end {
+                    push_index(index);
+                }
+                for index in (backward_start..first_vis).rev() {
+                    push_index(index);
+                }
+            } else {
+                for index in (rev_ahead_start..first_vis).rev() {
+                    push_index(index);
+                }
+                for index in last_vis.saturating_add(1)..=rev_behind_end {
+                    push_index(index);
+                }
+            }
+        }
+        self.pdf_cache.sync_viewport(super::pdf_cache::PdfViewportPlan {
+            visible: visible_keys,
+            lookahead: lookahead_keys,
+            thumbnails: Vec::new(),
+            scroll_edge,
+            sharp_edge,
+            thumbnail_edge: 384,
+            settled,
+            fast_moving,
+            chunk_size,
+        });
+        // Retain visible pages plus one immediate neighbor on each side so
+        // scrolling across page boundaries does not evict and re-rasterize
+        // ink layers on every reversal, while still bounding long documents.
         let mut nearby = frames.iter().map(|(index, _)| *index).collect::<Vec<_>>();
         if let Some(stack) = &stack
             && let (Some((first_page, _)), Some((last_page, _))) =
@@ -802,89 +972,6 @@ impl Painter {
                 }
             }
         }
-        let mut warm_assets = HashSet::new();
-        let mut visible_decoding = false;
-        for &index in &nearby {
-            let page_id = controller.session().document.pages[index].id;
-            let visible_page = ids.contains(&page_id);
-            let Some(pdf) = controller.session().document.pages[index]
-                .properties
-                .pdf
-                .clone()
-            else {
-                continue;
-            };
-            controller.request_pdf_scroll_preview(pdf.clone());
-            if settled && visible_page {
-                controller.request_pdf_background(pdf.clone());
-            }
-            let full_asset = pdf.preview_asset.as_ref().and_then(|asset| {
-                controller
-                    .asset_path(asset)
-                    .filter(|p| self.backgrounds.contains_key(asset) || p.is_file())
-                    .map(|p| (asset, p))
-            });
-            let scroll_asset = Controller::pdf_scroll_preview_asset(&pdf).filter(|asset| {
-                self.backgrounds.contains_key(asset)
-                    || controller.asset_path(asset).is_some_and(|p| p.is_file())
-            });
-
-            let mut full_ready = false;
-            if visible_page && let Some((asset, path)) = &full_asset {
-                warm_assets.insert((*asset).clone());
-                let source = self
-                    .backgrounds
-                    .entry((*asset).clone())
-                    .or_insert_with(|| ImageSource::from(path.clone()));
-                full_ready = source.render_image().is_some();
-                if !full_ready {
-                    visible_decoding = true;
-                }
-            }
-            // Keep the lightweight scroll preview warm while full-res is still
-            // decoding (preventing a blank-page flash) and for neighboring pages
-            // once visible full-res pages finish decoding.
-            if !full_ready {
-                if visible_page && full_asset.is_some() {
-                    if let Some(asset) = scroll_asset.as_deref()
-                        && self.backgrounds.contains_key(asset)
-                    {
-                        warm_assets.insert(asset.to_owned());
-                    }
-                } else if visible_page || !visible_decoding {
-                    let fallback = if visible_page {
-                        scroll_asset.as_deref()
-                    } else {
-                        scroll_asset
-                            .as_deref()
-                            .or(full_asset.map(|(asset, _)| asset.as_str()))
-                    };
-                    if let Some(asset) = fallback
-                        && let Some(path) = controller.asset_path(asset)
-                    {
-                        warm_assets.insert(asset.to_owned());
-                        let source = self
-                            .backgrounds
-                            .entry(asset.to_owned())
-                            .or_insert_with(|| ImageSource::from(path));
-                        let _ = source.render_image();
-                    }
-                }
-            }
-        }
-        // GPUI otherwise retains every decoded PDF ever visited. Drop distant
-        // pages while keeping the small neighboring working set warm.
-        self.backgrounds.retain(|asset, source| {
-            if warm_assets.contains(asset) {
-                true
-            } else {
-                Self::release_background(source, window, cx);
-                false
-            }
-        });
-        // Retain visible pages plus one immediate neighbor on each side so
-        // scrolling across page boundaries does not evict and re-rasterize
-        // ink layers on every reversal, while still bounding long documents.
         let nearby_ids = nearby
             .iter()
             .map(|index| controller.session().document.pages[*index].id)
@@ -897,7 +984,7 @@ impl Painter {
                 false
             }
         });
-        let backgrounds = &mut self.backgrounds;
+        let pdf_cache = &self.pdf_cache;
         let dot_tile = &mut self.dot_tile;
         for (index, viewport) in frames {
             let id = controller.session().document.pages[index].id;
@@ -912,7 +999,7 @@ impl Painter {
                 viewport,
                 bounds,
                 editing,
-                backgrounds,
+                pdf_cache,
                 dot_tile,
                 window,
                 cx,
@@ -928,7 +1015,7 @@ impl Painter {
         viewport: Viewport,
         bounds: Bounds<Pixels>,
         editing: Option<Id>,
-        backgrounds: &mut HashMap<String, ImageSource>,
+        pdf_cache: &super::pdf_cache::PdfCache,
         dot_tile: &mut Option<CachedDotTile>,
         window: &mut Window,
         cx: &mut Context<NotesView>,
@@ -1133,7 +1220,7 @@ impl Painter {
                 &properties,
                 visible,
                 world,
-                backgrounds,
+                pdf_cache,
                 dot_tile,
                 window,
                 cx,
@@ -2056,7 +2143,7 @@ impl Painter {
         properties: &PageProperties,
         visible: Rect,
         world: Transform,
-        backgrounds: &mut HashMap<String, ImageSource>,
+        pdf_cache: &super::pdf_cache::PdfCache,
         dot_tile: &mut Option<CachedDotTile>,
         window: &mut Window,
         _cx: &mut Context<NotesView>,
@@ -2145,29 +2232,20 @@ impl Painter {
             }
         }
         if let Some(pdf) = &properties.pdf {
-            for asset in pdf
-                .preview_asset
-                .iter()
-                .cloned()
-                .chain(Controller::pdf_scroll_preview_asset(pdf))
-            {
-                let Some(source) = backgrounds.get(&asset) else {
-                    continue;
-                };
-                if let Some(image) = source.render_image() {
-                    let _ = window.paint_image_transformed(
-                        gpui_bounds(page),
-                        Default::default(),
-                        image,
-                        0,
-                        false,
-                        gpu_transform(world),
-                    );
-                    // Keep the quick image visible while the sharper image is
-                    // still decoding. A file existing does not mean it is ready
-                    // for the GPU yet.
-                    break;
-                }
+            let key = super::pdf_cache::PdfPageKey {
+                assets: controller.assets.clone(),
+                asset: pdf.asset.clone(),
+                page: pdf.page,
+            };
+            if let Some(image) = pdf_cache.get(&key) {
+                let _ = window.paint_image_transformed(
+                    gpui_bounds(page),
+                    Default::default(),
+                    image,
+                    0,
+                    false,
+                    gpu_transform(world),
+                );
             }
             return;
         }

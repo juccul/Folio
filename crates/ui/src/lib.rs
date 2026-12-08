@@ -4,6 +4,7 @@
 pub mod compat;
 mod accessibility;
 mod diagnostics;
+mod dither;
 mod document_actions;
 mod executor;
 use document_actions::MoreSection;
@@ -37,6 +38,7 @@ mod ocr_setup;
 mod page_size;
 mod paint;
 mod painting;
+mod pdf_cache;
 pub use paint::*;
 mod pen_menu;
 mod pen_presets;

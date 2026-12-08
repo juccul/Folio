@@ -447,6 +447,132 @@ impl Drop for WorkerGroup {
         }
     }
 }
+
+/// Thread-safe handle to immediately terminate a [`ManagedChild`] and its
+/// descendants (e.g. when a scroll jump preempts an in-flight PDF render).
+#[derive(Clone, Default)]
+pub struct KillHandle {
+    #[cfg(unix)]
+    pgid: std::sync::Arc<std::sync::Mutex<Option<libc::pid_t>>>,
+    #[cfg(windows)]
+    job: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
+}
+impl KillHandle {
+    /// Immediately terminate the child process group / job if still armed.
+    pub fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self
+            .pgid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            // SAFETY: spawned with `process_group(0)` and disarmed before reaping.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // KILL_ON_JOB_CLOSE terminates the entire job immediately.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(job as *mut _) };
+        }
+    }
+    fn disarm(&self) {
+        #[cfg(unix)]
+        {
+            self.pgid.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(job as *mut _) };
+        }
+    }
+}
+
+/// A background subprocess owned by its caller with streaming stdout and
+/// instant cross-thread cancellation via [`KillHandle`].
+pub struct ManagedChild {
+    child: std::process::Child,
+    kill: KillHandle,
+    reaped: bool,
+}
+impl ManagedChild {
+    pub fn kill_handle(&self) -> KillHandle {
+        self.kill.clone()
+    }
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+    pub fn kill_and_wait(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.kill.kill();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+    pub fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        // Disarm before reaping so a late `kill()` cannot signal a recycled PID.
+        self.kill.disarm();
+        let status = self.child.wait();
+        #[cfg(windows)]
+        self.kill.disarm();
+        self.reaped = true;
+        status
+    }
+}
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+/// Spawn a subprocess with null stdin/stderr and piped stdout inside an isolated
+/// process group (Unix) or Job Object (Windows) for instant cancellation.
+pub fn spawn_managed(command: &mut Command) -> std::io::Result<ManagedChild> {
+    configure_command(command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+        let child = command.spawn_background()?;
+        let pgid = child.id() as libc::pid_t;
+        Ok(ManagedChild {
+            child,
+            kill: KillHandle {
+                pgid: std::sync::Arc::new(std::sync::Mutex::new(Some(pgid))),
+            },
+            reaped: false,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let job = new_windows_worker_job()
+            .map_err(|code| std::io::Error::from_raw_os_error(code as i32))?;
+        let child = match spawn_windows_worker(command, Some(job)) {
+            Ok(child) => child,
+            Err(error) => {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(job as *mut _) };
+                return Err(error);
+            }
+        };
+        Ok(ManagedChild {
+            child,
+            kill: KillHandle {
+                job: std::sync::Arc::new(std::sync::Mutex::new(Some(job))),
+            },
+            reaped: false,
+        })
+    }
+}
+
 pub struct Output {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,

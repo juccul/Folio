@@ -13,11 +13,15 @@ folio-canvas = { path = "../canvas" }
 folio-ink = { path = "../ink" }
 folio-input = { path = "../input" }
 folio-export = { path = "../export" }
+folio-pdf = { path = "../pdf" }
+folio-platform = { path = "../platform" }
 folio-storage = { path = "../storage" }
 folio-tour-assets = { path = "../tour-assets" }
 folio-update = { path = "../update" }
 image.workspace = true
 resvg.workspace = true
 smallvec = "1"
+# Same wgpu version Rune uses, for the Rgba16Float dithered blur compositor.
+wgpu = { version = "~30.0.1", default-features = false }
 # Rune's winit, patched in the workspace with Folio's tablet extension.
 winit = { version = "0.30", default-features = false }

@@ -289,7 +289,11 @@ pub fn run(
         // Glyphs with CoreText's weight on every platform: Rune's default
         // off macOS draws small text, dark text on light fills most of all,
         // thin and ragged.
-        .font_smoothing(rune::FontSmoothing::Windfoil);
+        .font_smoothing(rune::FontSmoothing::Windfoil)
+        // Keep backdrop blur and translucent glass tints in 16-bit float until
+        // a final dithered blit to the 8-bit window surface, eliminating blur
+        // banding without a vendored Rune fork.
+        .compositor(dither::DitherCompositor::default());
     let handle = app.handle();
     ready(handle.clone());
     app.args(rune_args)

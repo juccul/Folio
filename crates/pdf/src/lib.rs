@@ -1,7 +1,11 @@
 //! Original PDFs with lazy, bounded Poppler previews. Metadata and passwords are
 //! handled in Rust; only requested pages are rendered on document workers.
 use folio_document::*;
-use std::{path::Path, time::Duration};
+use std::{
+    io::{BufRead, BufReader, Read},
+    path::Path,
+    time::Duration,
+};
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("PDF import: {0}")]
@@ -208,6 +212,201 @@ pub fn render_preview_scaled(
     }
     result
 }
+
+/// A PDF page rasterized to straight-alpha RGBA in memory.
+pub struct RenderedPage {
+    pub page: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+const MAX_RENDER_PIXELS: u64 = 64_000_000;
+
+/// Stream a contiguous inclusive range of PDF pages directly to straight-alpha
+/// RGBA via `pdftoppm` raw PPM output, avoiding PNG compression, disk writes,
+/// and per-page xref reparsing. Calls `on_spawn` with a [`folio_platform::KillHandle`]
+/// so callers can preempt the subprocess immediately, and invokes `on_page` as
+/// each page finishes rendering.
+#[allow(clippy::too_many_arguments)]
+pub fn render_pages_rgba(
+    assets: &Path,
+    asset: &str,
+    first_page: u32,
+    last_page: u32,
+    size: u32,
+    cancelled: &dyn Fn() -> bool,
+    on_spawn: impl FnOnce(folio_platform::KillHandle),
+    mut on_page: impl FnMut(RenderedPage),
+) -> Result<(), Error> {
+    if first_page == 0 || last_page < first_page {
+        return Err(Error::Invalid("Invalid PDF page range".into()));
+    }
+    if cancelled() {
+        return Ok(());
+    }
+    let source = checked_asset(assets, asset)?;
+    if !source.is_file() {
+        return Err(Error::Invalid("Missing PDF source asset".into()));
+    }
+    let mut command = folio_platform::command(folio_platform::tool_path("pdftoppm"));
+    command
+        .args([
+            "-f",
+            &first_page.to_string(),
+            "-l",
+            &last_page.to_string(),
+            "-cropbox",
+            "-scale-to",
+            &size.clamp(64, 2400).to_string(),
+        ])
+        .arg(&source);
+    let mut child = folio_platform::spawn_managed(&mut command)?;
+    on_spawn(child.kill_handle());
+    if cancelled() {
+        child.kill_and_wait();
+        return Ok(());
+    }
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| Error::Invalid("pdftoppm did not open stdout".into()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+    let mut scratch = Vec::new();
+    let mut current_page = first_page;
+    let mut rendered_any = false;
+    while current_page <= last_page {
+        if cancelled() {
+            child.kill_and_wait();
+            return Ok(());
+        }
+        let header = match read_ppm_header(&mut reader) {
+            Ok(Some(header)) => header,
+            Ok(None) => break,
+            Err(_) if cancelled() => {
+                child.kill_and_wait();
+                return Ok(());
+            }
+            Err(error) => {
+                child.kill_and_wait();
+                return Err(error);
+            }
+        };
+        let (channels, width, height) = header;
+        let pixels = (width as u64)
+            .checked_mul(height as u64)
+            .filter(|&n| n > 0 && n <= MAX_RENDER_PIXELS)
+            .ok_or_else(|| Error::Invalid("PDF page raster exceeds size limit".into()))?;
+        let raw_len = (pixels as usize)
+            .checked_mul(channels)
+            .ok_or_else(|| Error::Invalid("PDF page raster overflow".into()))?;
+        scratch.resize(raw_len, 0);
+        if let Err(error) = reader.read_exact(&mut scratch) {
+            if cancelled() {
+                child.kill_and_wait();
+                return Ok(());
+            }
+            child.kill_and_wait();
+            return Err(Error::Io(error));
+        }
+        if cancelled() {
+            child.kill_and_wait();
+            return Ok(());
+        }
+        let rgba_len = (pixels as usize)
+            .checked_mul(4)
+            .ok_or_else(|| Error::Invalid("PDF RGBA buffer overflow".into()))?;
+        let mut rgba = Vec::with_capacity(rgba_len);
+        if channels == 3 {
+            for &[r, g, b] in scratch.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        } else {
+            for &g in &scratch {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        rendered_any = true;
+        on_page(RenderedPage {
+            page: current_page,
+            width,
+            height,
+            rgba,
+        });
+        current_page = current_page.saturating_add(1);
+    }
+    drop(reader);
+    if cancelled() {
+        child.kill_and_wait();
+        return Ok(());
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(Error::Invalid(format!(
+            "PDF renderer exited with {status}"
+        )));
+    }
+    if !rendered_any {
+        return Err(Error::Invalid("PDF page could not be rendered".into()));
+    }
+    Ok(())
+}
+
+fn read_ppm_token(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    let mut byte = [0u8; 1];
+    // Skip leading ASCII whitespace and `# ... \n` comments.
+    loop {
+        match reader.read(&mut byte)? {
+            0 => return Ok(None),
+            _ if byte[0].is_ascii_whitespace() => continue,
+            _ if byte[0] == b'#' => {
+                loop {
+                    if reader.read(&mut byte)? == 0 || byte[0] == b'\n' {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    let mut token = Vec::with_capacity(16);
+    token.push(byte[0]);
+    while token.len() < 64 {
+        match reader.read(&mut byte)? {
+            0 => break,
+            // Consume exactly one trailing whitespace byte (critical after maxval).
+            _ if byte[0].is_ascii_whitespace() => break,
+            _ => token.push(byte[0]),
+        }
+    }
+    String::from_utf8(token)
+        .map(Some)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid PPM header"))
+}
+
+fn read_ppm_header(reader: &mut impl BufRead) -> Result<Option<(usize, u32, u32)>, Error> {
+    let Some(magic) = read_ppm_token(reader)? else {
+        return Ok(None);
+    };
+    let channels = match magic.as_str() {
+        "P6" => 3usize,
+        "P5" => 1usize,
+        _ => return Err(Error::Invalid(format!("Unsupported PPM magic: {magic}"))),
+    };
+    let parse_u32 = |token: Option<String>| -> Result<u32, Error> {
+        token
+            .ok_or_else(|| Error::Invalid("Truncated PPM header".into()))?
+            .parse::<u32>()
+            .map_err(|_| Error::Invalid("Invalid PPM dimension".into()))
+    };
+    let width = parse_u32(read_ppm_token(reader)?)?;
+    let height = parse_u32(read_ppm_token(reader)?)?;
+    let maxval = parse_u32(read_ppm_token(reader)?)?;
+    if maxval != 255 {
+        return Err(Error::Invalid(format!("Unsupported PPM maxval: {maxval}")));
+    }
+    Ok(Some((channels, width, height)))
+}
+
 fn checked_asset(assets: &Path, name: &str) -> Result<std::path::PathBuf, Error> {
     let p = Path::new(name);
     let mut components = p.components();
@@ -272,6 +471,55 @@ mod tests {
         let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
         let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
         assert!((width as f32 / height as f32 - props.width / props.height).abs() < 0.01);
+        // Streaming RGBA range rendering produces matching dimensions in memory
+        // without creating PNG preview files for untouched pages, and stops
+        // cleanly when cancelled mid-range.
+        let mut streamed = Vec::new();
+        render_pages_rgba(
+            &root.join("assets"),
+            &bg.asset,
+            1,
+            3,
+            480,
+            &|| false,
+            |_| {},
+            |page| streamed.push((page.page, page.width, page.height, page.rgba.len())),
+        )
+        .unwrap();
+        assert_eq!(streamed.len(), 3);
+        assert_eq!(
+            streamed.iter().map(|(p, _, _, _)| *p).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let (_, sw, sh, slen) = streamed[1];
+        assert_eq!(sw.max(sh), 480);
+        assert_eq!(slen, (sw as usize) * (sh as usize) * 4);
+        assert!((sw as f32 / sh as f32 - props.width / props.height).abs() < 0.02);
+
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let kill_slot: std::sync::Mutex<Option<folio_platform::KillHandle>> =
+            std::sync::Mutex::new(None);
+        let mut partial = Vec::new();
+        render_pages_rgba(
+            &root.join("assets"),
+            &bg.asset,
+            1,
+            3,
+            480,
+            &|| cancelled.load(std::sync::atomic::Ordering::Acquire),
+            |kill| {
+                *kill_slot.lock().unwrap() = Some(kill);
+            },
+            |page| {
+                partial.push(page.page);
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(kill) = kill_slot.lock().unwrap().as_ref() {
+                    kill.kill();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(partial, vec![1]);
         assert!(
             pages[0]
                 .properties

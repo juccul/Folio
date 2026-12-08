@@ -22,13 +22,6 @@ The workspace patches Rune's `rune-image` to `vendor/rune-image`, an unchanged c
 - `Cargo.toml`: the dependency versions Rune's workspace supplied, written out, and no workspace lints.
 - `src/pixels.rs`: fitted placement no longer clamps a drawn image to at least one point inside a frame narrower or shorter than a point (an image in a menu that grows from or shrinks to nothing), which panicked because `f32::clamp`'s lower bound passed its upper one.
 
-## rune 0.0.1 (Rune, revision dd672fc) — MIT
-
-The workspace patches Rune's `rune` crate to `vendor/rune`, the crate's sources without its examples and tests, unchanged except:
-
-- `Cargo.toml`: the dependency versions Rune's workspace supplied, written out (sibling Rune crates from the same Git revision), no `[[example]]`/`[[test]]` targets, and Rune's own warnings allowed so they stay out of Folio builds.
-- `src/shaders/backdrop_composite.wgsl` with `src/runtime/paint/slots.rs` and `src/runtime/paint/build/layers.rs`: the backdrop blur's composite dithers the 16-bit blur before the 8-bit window target rounds it into bands, with triangular noise of one step scaled by what the glass tint lets through (blur records carry the tint's top and bottom alpha in their unused `fill.rg`). Windows' precompiled composite bytecode no longer matches this WGSL, so that one small shader compiles at first use there.
-
 All original notices remain in these directories and `third_party/licenses`. Cargo.lock identifies exact versions.
 
 Reusable native controls refine existing hover styles rather than asserting that only one hover builder exists. This fixes debug-build panics when themed document tabs override the base control background. Existing hover properties are retained unless explicitly overridden.

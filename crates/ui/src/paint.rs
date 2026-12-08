@@ -583,6 +583,12 @@ pub fn take_images_ready() -> bool {
     IMAGES_READY.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// Marks background raster images as ready and wakes the UI event loop.
+pub(crate) fn notify_images_ready() {
+    IMAGES_READY.store(true, std::sync::atomic::Ordering::Release);
+    crate::executor::wake();
+}
+
 /// Bounds the decoded file-image cache by entry count. The canvas painter
 /// forgets PDF previews that leave the view, so the cache only holds what is
 /// on screen plus near neighbours; a byte cap would evict visible pages (one

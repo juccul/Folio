@@ -2640,22 +2640,44 @@ impl NotesView {
             row_height,
             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let theme = Theme::new(&this.controller.settings);
+                let thumb_edge = ((max_height * window.scale_factor()).ceil() as u32)
+                    .clamp(128, 768)
+                    .max(384);
+                let mut pdf_thumbs = Vec::new();
+                for index in range.clone() {
+                    let page = &this.controller.session().document.pages[index];
+                    if page.objects.is_empty()
+                        && let Some(pdf) = &page.properties.pdf
+                    {
+                        pdf_thumbs.push(super::pdf_cache::PdfPageKey {
+                            assets: this.controller.assets.clone(),
+                            asset: pdf.asset.clone(),
+                            page: pdf.page,
+                        });
+                    }
+                }
+                this.painter.sync_pdf_thumbnails(pdf_thumbs, thumb_edge);
                 let mut rows = Vec::new();
                 for index in range {
-                    let background = this.controller.session().document.pages[index]
-                        .properties
-                        .pdf
-                        .clone();
-                    if let Some(background) = background {
-                        this.controller.request_pdf_background(background);
-                    }
-                    let thumbnail = this.thumbnail(
-                        ThumbnailSource::Current(index),
-                        width,
-                        max_height,
-                        window,
-                        cx,
-                    );
+                    let (plain_pdf, background) = {
+                        let page = &this.controller.session().document.pages[index];
+                        (page.objects.is_empty(), page.properties.pdf.clone())
+                    };
+                    let thumbnail = if plain_pdf && let Some(pdf) = &background {
+                        let page = &this.controller.session().document.pages[index];
+                        this.pdf_sidebar_thumbnail(page, pdf, width, max_height)
+                    } else {
+                        if let Some(background) = background {
+                            this.controller.request_pdf_background(background);
+                        }
+                        this.thumbnail(
+                            ThumbnailSource::Current(index),
+                            width,
+                            max_height,
+                            window,
+                            cx,
+                        )
+                    };
                     let page = &this.controller.session().document.pages[index];
                     let page_id = page.id;
                     let bookmark = page.properties.bookmark.clone();
