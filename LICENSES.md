@@ -61,13 +61,10 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [atspi-proxies](https://github.com/odilia-app/atspi) | 0.13.0 | Apache-2.0 OR MIT | [notices](third_party/licenses/atspi-proxies-0.13.0/) |
 | [autocfg](https://github.com/cuviper/autocfg) | 1.5.1 | Apache-2.0 OR MIT | [notices](third_party/licenses/autocfg-1.5.1/) |
 | [base64](https://github.com/marshallpierce/rust-base64) | 0.22.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/base64-0.22.1/) |
-| [base64](https://github.com/marshallpierce/rust-base64) | 0.23.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/base64-0.23.1/) |
 | [bit-set](https://github.com/contain-rs/bit-set) | 0.10.0 | Apache-2.0 OR MIT | [notices](third_party/licenses/bit-set-0.10.0/) |
 | [bit-vec](https://github.com/contain-rs/bit-vec) | 0.9.1 | Apache-2.0 OR MIT | [notices](third_party/licenses/bit-vec-0.9.1/) |
-| [bitflags](https://github.com/bitflags/bitflags) | 1.3.2 | MIT/Apache-2.0 | [notices](third_party/licenses/bitflags-1.3.2/) |
 | [bitflags](https://github.com/bitflags/bitflags) | 2.13.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/bitflags-2.13.2/) |
 | [blake3](https://github.com/BLAKE3-team/BLAKE3) | 1.8.7 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | [notices](third_party/licenses/blake3-1.8.7/) |
-| [block-buffer](https://github.com/RustCrypto/utils) | 0.10.4 | MIT OR Apache-2.0 | [notices](third_party/licenses/block-buffer-0.10.4/) |
 | [block-buffer](https://github.com/RustCrypto/utils) | 0.12.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/block-buffer-0.12.1/) |
 | [block-padding](https://github.com/RustCrypto/utils) | 0.4.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/block-padding-0.4.2/) |
 | [blocking](https://github.com/smol-rs/blocking) | 1.7.0 | Apache-2.0 OR MIT | [notices](third_party/licenses/blocking-1.7.0/) |
@@ -76,7 +73,6 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [bytemuck](https://github.com/Lokathor/bytemuck) | 1.25.2 | Zlib OR Apache-2.0 OR MIT | [notices](third_party/licenses/bytemuck-1.25.2/) |
 | [bytemuck_derive](https://github.com/Lokathor/bytemuck) | 1.12.1 | Zlib OR Apache-2.0 OR MIT | [notices](third_party/licenses/bytemuck_derive-1.12.1/) |
 | [byteorder-lite](https://github.com/image-rs/byteorder-lite) | 0.1.0 | Unlicense OR MIT | [notices](third_party/licenses/byteorder-lite-0.1.0/) |
-| [bytes](https://github.com/tokio-rs/bytes) | 1.12.1 | MIT | [notices](third_party/licenses/bytes-1.12.1/) |
 | [calloop](https://github.com/Smithay/calloop) | 0.13.0 | MIT | [notices](third_party/licenses/calloop-0.13.0/) |
 | [calloop-wayland-source](https://github.com/smithay/calloop-wayland-source) | 0.3.0 | MIT | [notices](third_party/licenses/calloop-wayland-source-0.3.0/) |
 | [cbc](https://github.com/RustCrypto/block-modes) | 0.2.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/cbc-0.2.1/) |
@@ -94,17 +90,14 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [core_detect](https://github.com/thomcc/core_detect) | 1.0.0 | MIT/Apache-2.0 | [notices](third_party/licenses/core_detect-1.0.0/) |
 | [core_maths](https://github.com/robertbastian/core_maths) | 0.1.1 | MIT | [notices](third_party/licenses/core_maths-0.1.1/) |
 | [cpubits](https://github.com/RustCrypto/utils) | 0.1.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/cpubits-0.1.1/) |
-| [cpufeatures](https://github.com/RustCrypto/utils) | 0.2.17 | MIT OR Apache-2.0 | [notices](third_party/licenses/cpufeatures-0.2.17/) |
 | [cpufeatures](https://github.com/RustCrypto/utils) | 0.3.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/cpufeatures-0.3.1/) |
 | [crc32fast](https://github.com/srijs/rust-crc32fast) | 1.5.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/crc32fast-1.5.2/) |
 | [crossbeam-deque](https://github.com/crossbeam-rs/crossbeam) | 0.8.8 | MIT OR Apache-2.0 | [notices](third_party/licenses/crossbeam-deque-0.8.8/) |
 | [crossbeam-epoch](https://github.com/crossbeam-rs/crossbeam) | 0.9.21 | MIT OR Apache-2.0 | [notices](third_party/licenses/crossbeam-epoch-0.9.21/) |
 | [crossbeam-utils](https://github.com/crossbeam-rs/crossbeam) | 0.8.23 | MIT OR Apache-2.0 | [notices](third_party/licenses/crossbeam-utils-0.8.23/) |
-| [crypto-common](https://github.com/RustCrypto/traits) | 0.1.7 | MIT OR Apache-2.0 | [notices](third_party/licenses/crypto-common-0.1.7/) |
 | [crypto-common](https://github.com/RustCrypto/traits) | 0.2.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/crypto-common-0.2.2/) |
 | [cursor-icon](https://github.com/rust-windowing/cursor-icon) | 1.2.0 | MIT OR Apache-2.0 OR Zlib | [notices](third_party/licenses/cursor-icon-1.2.0/) |
 | [data-url](https://github.com/servo/rust-url) | 0.3.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/data-url-0.3.2/) |
-| [digest](https://github.com/RustCrypto/traits) | 0.10.7 | MIT OR Apache-2.0 | [notices](third_party/licenses/digest-0.10.7/) |
 | [digest](https://github.com/RustCrypto/traits) | 0.11.3 | MIT OR Apache-2.0 | [notices](third_party/licenses/digest-0.11.3/) |
 | [displaydoc](https://github.com/yaahc/displaydoc) | 0.2.7 | MIT OR Apache-2.0 | [notices](third_party/licenses/displaydoc-0.2.7/) |
 | [dlib](https://github.com/elinorbgr/dlib) | 0.5.3 | MIT | [notices](third_party/licenses/dlib-0.5.3/) |
@@ -141,18 +134,12 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [fontconfig-parser](https://github.com/Riey/fontconfig-parser) | 0.5.8 | MIT | [notices](third_party/licenses/fontconfig-parser-0.5.8/) |
 | [fontdb](https://github.com/RazrFalcon/fontdb) | 0.23.0 | MIT | [notices](third_party/licenses/fontdb-0.23.0/) |
 | [fontique](https://github.com/linebender/parley) | 0.12.0 | Apache-2.0 OR MIT | [notices](third_party/licenses/fontique-0.12.0/) |
-| [form_urlencoded](https://github.com/servo/rust-url) | 1.2.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/form_urlencoded-1.2.2/) |
-| [futures](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-0.3.34/) |
-| [futures-channel](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-channel-0.3.34/) |
 | [futures-core](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-core-0.3.34/) |
-| [futures-executor](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-executor-0.3.34/) |
 | [futures-io](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-io-0.3.34/) |
 | [futures-lite](https://github.com/smol-rs/futures-lite) | 2.6.1 | Apache-2.0 OR MIT | [notices](third_party/licenses/futures-lite-2.6.1/) |
 | [futures-macro](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-macro-0.3.34/) |
-| [futures-sink](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-sink-0.3.34/) |
 | [futures-task](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-task-0.3.34/) |
 | [futures-util](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/futures-util-0.3.34/) |
-| [generic-array](https://github.com/fizyk20/generic-array.git) | 0.14.7 | MIT | [notices](third_party/licenses/generic-array-0.14.7/) |
 | [gethostname](https://codeberg.org/swsnr/gethostname.rs.git) | 1.1.0 | Apache-2.0 | [notices](third_party/licenses/gethostname-1.1.0/) |
 | [getrandom](https://github.com/rust-random/getrandom) | 0.2.17 | MIT OR Apache-2.0 | [notices](third_party/licenses/getrandom-0.2.17/) |
 | [getrandom](https://github.com/rust-random/getrandom) | 0.3.4 | MIT OR Apache-2.0 | [notices](third_party/licenses/getrandom-0.3.4/) |
@@ -166,14 +153,7 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [hashbrown](https://github.com/rust-lang/hashbrown) | 0.17.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/hashbrown-0.17.1/) |
 | [hashlink](https://github.com/djc/hashlink) | 0.12.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/hashlink-0.12.2/) |
 | [hex](https://github.com/KokaKiwi/rust-hex) | 0.4.3 | MIT OR Apache-2.0 | [notices](third_party/licenses/hex-0.4.3/) |
-| [http](https://github.com/hyperium/http) | 1.5.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/http-1.5.0/) |
-| [http-body](https://github.com/hyperium/http-body) | 1.1.0 | MIT | [notices](third_party/licenses/http-body-1.1.0/) |
-| [http-body-util](https://github.com/hyperium/http-body) | 0.1.5 | MIT | [notices](third_party/licenses/http-body-util-0.1.5/) |
-| [httparse](https://github.com/seanmonstar/httparse) | 1.10.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/httparse-1.10.1/) |
 | [hybrid-array](https://github.com/RustCrypto/hybrid-array) | 0.4.15 | MIT OR Apache-2.0 | [notices](third_party/licenses/hybrid-array-0.4.15/) |
-| [hyper](https://github.com/hyperium/hyper) | 1.11.1 | MIT | [notices](third_party/licenses/hyper-1.11.1/) |
-| [hyper-rustls](https://github.com/rustls/hyper-rustls) | 0.27.10 | Apache-2.0 OR ISC OR MIT | [notices](third_party/licenses/hyper-rustls-0.27.10/) |
-| [hyper-util](https://github.com/hyperium/hyper-util) | 0.1.21 | MIT | [notices](third_party/licenses/hyper-util-0.1.21/) |
 | [icu_collections](https://github.com/unicode-org/icu4x) | 2.3.0 | Unicode-3.0 | [notices](third_party/licenses/icu_collections-2.3.0/) |
 | [icu_locale_core](https://github.com/unicode-org/icu4x) | 2.3.0 | Unicode-3.0 | [notices](third_party/licenses/icu_locale_core-2.3.0/) |
 | [icu_locale_fallback](https://github.com/unicode-org/icu4x) | 2.3.0 | Unicode-3.0 | [notices](third_party/licenses/icu_locale_fallback-2.3.0/) |
@@ -185,20 +165,15 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [icu_provider](https://github.com/unicode-org/icu4x) | 2.3.1 | Unicode-3.0 | [notices](third_party/licenses/icu_provider-2.3.1/) |
 | [icu_segmenter](https://github.com/unicode-org/icu4x) | 2.3.0 | Unicode-3.0 | [notices](third_party/licenses/icu_segmenter-2.3.0/) |
 | [icu_segmenter_data](https://github.com/unicode-org/icu4x) | 2.3.0 | Unicode-3.0 | [notices](third_party/licenses/icu_segmenter_data-2.3.0/) |
-| [idna](https://github.com/servo/rust-url/) | 1.1.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/idna-1.1.0/) |
-| [idna_adapter](https://github.com/hsivonen/idna_adapter) | 1.2.2 | Apache-2.0 OR MIT | [notices](third_party/licenses/idna_adapter-1.2.2/) |
 | [image](https://github.com/image-rs/image) | 0.25.10 | MIT OR Apache-2.0 | [notices](third_party/licenses/image-0.25.10/) |
 | [image-webp](https://github.com/image-rs/image-webp) | 0.2.4 | MIT OR Apache-2.0 | [notices](third_party/licenses/image-webp-0.2.4/) |
-| [imagesize](https://github.com/Roughsketch/imagesize) | 0.13.0 | MIT | [notices](third_party/licenses/imagesize-0.13.0/) |
 | [imagesize](https://github.com/Roughsketch/imagesize) | 0.14.0 | MIT | [notices](third_party/licenses/imagesize-0.14.0/) |
 | [indexmap](https://github.com/indexmap-rs/indexmap) | 2.14.2 | Apache-2.0 OR MIT | [notices](third_party/licenses/indexmap-2.14.2/) |
 | [inout](https://github.com/RustCrypto/utils) | 0.2.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/inout-0.2.2/) |
-| [ipnet](https://github.com/krisprice/ipnet) | 2.12.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/ipnet-2.12.2/) |
 | [itoa](https://github.com/dtolnay/itoa) | 1.0.18 | MIT OR Apache-2.0 | [notices](third_party/licenses/itoa-1.0.18/) |
 | [jobserver](https://github.com/rust-lang/jobserver-rs) | 0.1.35 | MIT OR Apache-2.0 | [notices](third_party/licenses/jobserver-0.1.35/) |
 | [krilla](https://github.com/LaurenzV/krilla) | 0.8.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/krilla-0.8.2/) |
 | [krilla-svg](https://github.com/LaurenzV/krilla) | 0.8.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/krilla-svg-0.8.1/) |
-| [kurbo](https://github.com/linebender/kurbo) | 0.11.3 | Apache-2.0 OR MIT | [notices](third_party/licenses/kurbo-0.11.3/) |
 | [kurbo](https://github.com/linebender/kurbo) | 0.13.1 | Apache-2.0 OR MIT | [notices](third_party/licenses/kurbo-0.13.1/) |
 | [latex-rust](https://github.com/jscarr64/LaTeX-Rust) | 2.1.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/latex-rust-2.1.0/) |
 | [libc](https://github.com/rust-lang/libc) | 0.2.190 | MIT OR Apache-2.0 | [notices](third_party/licenses/libc-0.2.190/) |
@@ -213,13 +188,11 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [lock_api](https://github.com/Amanieu/parking_lot) | 0.4.14 | MIT OR Apache-2.0 | [notices](third_party/licenses/lock_api-0.4.14/) |
 | [log](https://github.com/rust-lang/log) | 0.4.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/log-0.4.34/) |
 | [lopdf](https://github.com/J-F-Liu/lopdf.git) | 0.45.0 | MIT | [notices](third_party/licenses/lopdf-0.45.0/) |
-| [lru-slab](https://github.com/Ralith/lru-slab) | 0.1.3 | MIT OR Apache-2.0 OR Zlib | [notices](third_party/licenses/lru-slab-0.1.3/) |
 | [md-5](https://github.com/RustCrypto/hashes) | 0.11.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/md-5-0.11.0/) |
 | [memchr](https://github.com/BurntSushi/memchr) | 2.8.3 | Unlicense OR MIT | [notices](third_party/licenses/memchr-2.8.3/) |
 | [memmap2](https://github.com/RazrFalcon/memmap2-rs) | 0.9.11 | MIT OR Apache-2.0 | [notices](third_party/licenses/memmap2-0.9.11/) |
 | [miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) | 0.8.9 | MIT OR Zlib OR Apache-2.0 | [notices](third_party/licenses/miniz_oxide-0.8.9/) |
 | [miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) | 0.9.1 | MIT OR Zlib OR Apache-2.0 | [notices](third_party/licenses/miniz_oxide-0.9.1/) |
-| [mio](https://github.com/tokio-rs/mio) | 1.2.3 | MIT | [notices](third_party/licenses/mio-1.2.3/) |
 | [moxcms](https://github.com/awxkee/moxcms.git) | 0.8.1 | BSD-3-Clause OR Apache-2.0 | [notices](third_party/licenses/moxcms-0.8.1/) |
 | [multiversion_no_op](https://github.com/hsivonen/multiversion_no_op) | 1.0.0 | Apache-2.0 OR MIT | [notices](third_party/licenses/multiversion_no_op-1.0.0/) |
 | [naga](https://github.com/gfx-rs/wgpu) | 30.0.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/naga-30.0.2/) |
@@ -251,7 +224,6 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [pin-project-lite](https://github.com/taiki-e/pin-project-lite) | 0.2.17 | Apache-2.0 OR MIT | [notices](third_party/licenses/pin-project-lite-0.2.17/) |
 | [piper](https://github.com/smol-rs/piper) | 0.2.5 | MIT OR Apache-2.0 | [notices](third_party/licenses/piper-0.2.5/) |
 | [pkg-config](https://github.com/rust-lang/pkg-config-rs) | 0.3.34 | MIT OR Apache-2.0 | [notices](third_party/licenses/pkg-config-0.3.34/) |
-| [png](https://github.com/image-rs/image-png) | 0.17.16 | MIT OR Apache-2.0 | [notices](third_party/licenses/png-0.17.16/) |
 | [png](https://github.com/image-rs/image-png) | 0.18.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/png-0.18.1/) |
 | [polling](https://github.com/smol-rs/polling) | 3.11.0 | Apache-2.0 OR MIT | [notices](third_party/licenses/polling-3.11.0/) |
 | [pollster](https://github.com/zesterer/pollster) | 1.0.3 | MIT OR Apache-2.0 | [notices](third_party/licenses/pollster-1.0.3/) |
@@ -266,13 +238,9 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [pxfm](https://github.com/awxkee/pxfm) | 0.1.30 | BSD-3-Clause OR Apache-2.0 | [notices](third_party/licenses/pxfm-0.1.30/) |
 | [quick-error](http://github.com/tailhook/quick-error) | 2.0.1 | MIT/Apache-2.0 | [notices](third_party/licenses/quick-error-2.0.1/) |
 | [quick-xml](https://github.com/tafia/quick-xml) | 0.41.0 | MIT | [notices](third_party/licenses/quick-xml-0.41.0/) |
-| [quinn](https://github.com/quinn-rs/quinn) | 0.11.12 | MIT OR Apache-2.0 | [notices](third_party/licenses/quinn-0.11.12/) |
-| [quinn-proto](https://github.com/quinn-rs/quinn) | 0.11.19 | MIT OR Apache-2.0 | [notices](third_party/licenses/quinn-proto-0.11.19/) |
-| [quinn-udp](https://github.com/quinn-rs/quinn) | 0.5.16 | MIT OR Apache-2.0 | [notices](third_party/licenses/quinn-udp-0.5.16/) |
 | [quote](https://github.com/dtolnay/quote) | 1.0.47 | MIT OR Apache-2.0 | [notices](third_party/licenses/quote-1.0.47/) |
 | [rand](https://github.com/rust-random/rand) | 0.10.3 | MIT OR Apache-2.0 | [notices](third_party/licenses/rand-0.10.3/) |
 | [rand_core](https://github.com/rust-random/rand_core) | 0.10.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/rand_core-0.10.1/) |
-| [rand_pcg](https://github.com/rust-random/rngs) | 0.10.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/rand_pcg-0.10.2/) |
 | [range-alloc](https://github.com/gfx-rs/range-alloc) | 0.1.5 | MIT OR Apache-2.0 | [notices](third_party/licenses/range-alloc-0.1.5/) |
 | [rangemap](https://github.com/jeffparsons/rangemap) | 1.8.0 | MIT/Apache-2.0 | [notices](third_party/licenses/rangemap-1.8.0/) |
 | [raw-window-handle](https://github.com/rust-windowing/raw-window-handle) | 0.6.2 | MIT OR Apache-2.0 OR Zlib | [notices](third_party/licenses/raw-window-handle-0.6.2/) |
@@ -281,8 +249,6 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [read-fonts](https://github.com/googlefonts/fontations) | 0.39.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/read-fonts-0.39.2/) |
 | [read-fonts](https://github.com/googlefonts/fontations) | 0.41.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/read-fonts-0.41.0/) |
 | [renderdoc-sys](https://github.com/ebkalderon/renderdoc-rs) | 1.1.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/renderdoc-sys-1.1.0/) |
-| [reqwest](https://github.com/seanmonstar/reqwest) | 0.12.28 | MIT OR Apache-2.0 | [notices](third_party/licenses/reqwest-0.12.28/) |
-| [resvg](https://github.com/linebender/resvg) | 0.45.1 | Apache-2.0 OR MIT | [notices](third_party/licenses/resvg-0.45.1/) |
 | [resvg](https://github.com/linebender/resvg) | 0.47.0 | Apache-2.0 OR MIT | [notices](third_party/licenses/resvg-0.47.0/) |
 | [rfd](https://github.com/PolyMeilex/rfd) | 0.17.2 | MIT | [notices](third_party/licenses/rfd-0.17.2/) |
 | [rgb](https://github.com/kornelski/rust-rgb) | 0.8.53 | MIT | [notices](third_party/licenses/rgb-0.8.53/) |
@@ -324,8 +290,6 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [serde_json](https://github.com/serde-rs/json) | 1.0.151 | MIT OR Apache-2.0 | [notices](third_party/licenses/serde_json-1.0.151/) |
 | [serde_repr](https://github.com/dtolnay/serde-repr) | 0.1.21 | MIT OR Apache-2.0 | [notices](third_party/licenses/serde_repr-0.1.21/) |
 | [serde_spanned](https://github.com/toml-rs/toml) | 1.1.3 | MIT OR Apache-2.0 | [notices](third_party/licenses/serde_spanned-1.1.3/) |
-| [serde_urlencoded](https://github.com/nox/serde_urlencoded) | 0.7.1 | MIT/Apache-2.0 | [notices](third_party/licenses/serde_urlencoded-0.7.1/) |
-| [sha2](https://github.com/RustCrypto/hashes) | 0.10.9 | MIT OR Apache-2.0 | [notices](third_party/licenses/sha2-0.10.9/) |
 | [sha2](https://github.com/RustCrypto/hashes) | 0.11.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/sha2-0.11.0/) |
 | [shlex](https://github.com/comex/rust-shlex) | 2.0.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/shlex-2.0.1/) |
 | [signal-hook-registry](https://github.com/vorner/signal-hook) | 1.4.8 | MIT OR Apache-2.0 | [notices](third_party/licenses/signal-hook-registry-1.4.8/) |
@@ -340,7 +304,6 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [smallvec](https://github.com/servo/rust-smallvec) | 1.16.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/smallvec-1.16.2/) |
 | [smithay-client-toolkit](https://github.com/smithay/client-toolkit) | 0.19.2 | MIT | [notices](third_party/licenses/smithay-client-toolkit-0.19.2/) |
 | [smol_str](https://github.com/rust-analyzer/smol_str) | 0.2.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/smol_str-0.2.2/) |
-| [socket2](https://github.com/rust-lang/socket2) | 0.6.5 | MIT OR Apache-2.0 | [notices](third_party/licenses/socket2-0.6.5/) |
 | [spirv](https://github.com/gfx-rs/rspirv) | 0.4.0+sdk-1.4.341.0 | Apache-2.0 | [notices](third_party/licenses/spirv-0.4.0+sdk-1.4.341.0/) |
 | [stable_deref_trait](https://github.com/storyyeller/stable_deref_trait) | 1.2.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/stable_deref_trait-1.2.1/) |
 | [stacker](https://github.com/rust-lang/stacker) | 0.1.25 | MIT OR Apache-2.0 | [notices](third_party/licenses/stacker-0.1.25/) |
@@ -349,12 +312,10 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [stringprep](https://github.com/sfackler/rust-stringprep) | 0.1.5 | MIT/Apache-2.0 | [notices](third_party/licenses/stringprep-0.1.5/) |
 | [subsetter](https://github.com/typst/subsetter) | 0.2.6 | MIT OR Apache-2.0 | [notices](third_party/licenses/subsetter-0.2.6/) |
 | [subtle](https://github.com/dalek-cryptography/subtle) | 2.6.1 | BSD-3-Clause | [notices](third_party/licenses/subtle-2.6.1/) |
-| [svgtypes](https://github.com/linebender/svgtypes) | 0.15.3 | Apache-2.0 OR MIT | [notices](third_party/licenses/svgtypes-0.15.3/) |
 | [svgtypes](https://github.com/linebender/svgtypes) | 0.16.1 | Apache-2.0 OR MIT | [notices](third_party/licenses/svgtypes-0.16.1/) |
 | [swash](https://github.com/dfrg/swash) | 0.2.10 | Apache-2.0 OR MIT | [notices](third_party/licenses/swash-0.2.10/) |
 | [syn](https://github.com/dtolnay/syn) | 2.0.119 | MIT OR Apache-2.0 | [notices](third_party/licenses/syn-2.0.119/) |
 | [syn](https://github.com/dtolnay/syn) | 3.0.6 | MIT OR Apache-2.0 | [notices](third_party/licenses/syn-3.0.6/) |
-| [sync_wrapper](https://github.com/Actyx/sync_wrapper) | 1.0.2 | Apache-2.0 | [notices](third_party/licenses/sync_wrapper-1.0.2/) |
 | [synstructure](https://github.com/mystor/synstructure) | 0.14.0 | MIT | [notices](third_party/licenses/synstructure-0.14.0/) |
 | [taffy](https://github.com/DioxusLabs/taffy) | 0.15.1 | MIT | [notices](third_party/licenses/taffy-0.15.1/) |
 | [tar](https://github.com/composefs/tar-rs) | 0.4.46 | MIT OR Apache-2.0 | [notices](third_party/licenses/tar-0.4.46/) |
@@ -372,22 +333,15 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [tiny-skia-path](https://github.com/linebender/tiny-skia/tree/master/path) | 0.12.0 | BSD-3-Clause | [notices](third_party/licenses/tiny-skia-path-0.12.0/) |
 | [tinystr](https://github.com/unicode-org/icu4x) | 0.8.4 | Unicode-3.0 | [notices](third_party/licenses/tinystr-0.8.4/) |
 | [tinyvec](https://github.com/Lokathor/tinyvec) | 1.13.3 | Zlib OR Apache-2.0 OR MIT | [notices](third_party/licenses/tinyvec-1.13.3/) |
-| [tokio](https://github.com/tokio-rs/tokio) | 1.53.1 | MIT | [notices](third_party/licenses/tokio-1.53.1/) |
-| [tokio-rustls](https://github.com/rustls/tokio-rustls) | 0.26.6 | MIT OR Apache-2.0 | [notices](third_party/licenses/tokio-rustls-0.26.6/) |
 | [toml](https://github.com/toml-rs/toml) | 1.2.2+spec-1.1.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/toml-1.2.2+spec-1.1.0/) |
 | [toml_datetime](https://github.com/toml-rs/toml) | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/toml_datetime-1.1.3+spec-1.1.0/) |
 | [toml_edit](https://github.com/toml-rs/toml) | 0.25.15+spec-1.1.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/toml_edit-0.25.15+spec-1.1.0/) |
 | [toml_parser](https://github.com/toml-rs/toml) | 1.1.6+spec-1.1.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/toml_parser-1.1.6+spec-1.1.0/) |
 | [toml_writer](https://github.com/toml-rs/toml) | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | [notices](third_party/licenses/toml_writer-1.2.0+spec-1.1.0/) |
-| [tower](https://github.com/tower-rs/tower) | 0.5.3 | MIT | [notices](third_party/licenses/tower-0.5.3/) |
-| [tower-http](https://github.com/tower-rs/tower-http) | 0.6.11 | MIT | [notices](third_party/licenses/tower-http-0.6.11/) |
-| [tower-layer](https://github.com/tower-rs/tower) | 0.3.3 | MIT | [notices](third_party/licenses/tower-layer-0.3.3/) |
-| [tower-service](https://github.com/tower-rs/tower) | 0.3.3 | MIT | [notices](third_party/licenses/tower-service-0.3.3/) |
 | [tracing](https://github.com/tokio-rs/tracing) | 0.1.44 | MIT | [notices](third_party/licenses/tracing-0.1.44/) |
 | [tracing-attributes](https://github.com/tokio-rs/tracing) | 0.1.31 | MIT | [notices](third_party/licenses/tracing-attributes-0.1.31/) |
 | [tracing-core](https://github.com/tokio-rs/tracing) | 0.1.36 | MIT | [notices](third_party/licenses/tracing-core-0.1.36/) |
 | [tree_magic_mini](https://github.com/mbrubeck/tree_magic/) | 3.2.2 | MIT | [notices](third_party/licenses/tree_magic_mini-3.2.2/) |
-| [try-lock](https://github.com/seanmonstar/try-lock) | 0.2.5 | MIT | [notices](third_party/licenses/try-lock-0.2.5/) |
 | [ttf-parser](https://github.com/harfbuzz/ttf-parser) | 0.25.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/ttf-parser-0.25.1/) |
 | [typenum](https://github.com/paholg/typenum) | 1.20.1 | MIT OR Apache-2.0 | [notices](third_party/licenses/typenum-1.20.1/) |
 | [unicode-bidi](https://github.com/servo/unicode-bidi) | 0.3.18 | MIT OR Apache-2.0 | [notices](third_party/licenses/unicode-bidi-0.3.18/) |
@@ -401,8 +355,6 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [unicode-vo](https://github.com/RazrFalcon/unicode-vo) | 0.1.0 | MIT/Apache-2.0 | [notices](third_party/licenses/unicode-vo-0.1.0/) |
 | [unicode-width](https://github.com/unicode-rs/unicode-width) | 0.2.2 | MIT OR Apache-2.0 | [notices](third_party/licenses/unicode-width-0.2.2/) |
 | [untrusted](https://github.com/briansmith/untrusted) | 0.9.0 | ISC | [notices](third_party/licenses/untrusted-0.9.0/) |
-| [url](https://github.com/servo/rust-url) | 2.5.8 | MIT OR Apache-2.0 | [notices](third_party/licenses/url-2.5.8/) |
-| [usvg](https://github.com/linebender/resvg) | 0.45.1 | Apache-2.0 OR MIT | [notices](third_party/licenses/usvg-0.45.1/) |
 | [usvg](https://github.com/linebender/resvg) | 0.47.0 | Apache-2.0 OR MIT | [notices](third_party/licenses/usvg-0.47.0/) |
 | [utf8_iter](https://github.com/hsivonen/utf8_iter) | 1.0.4 | Apache-2.0 OR MIT | [notices](third_party/licenses/utf8_iter-1.0.4/) |
 | [uuid](https://github.com/uuid-rs/uuid) | 1.26.1 | Apache-2.0 OR MIT | [notices](third_party/licenses/uuid-1.26.1/) |
@@ -410,7 +362,6 @@ The ink/geometric algorithms are original implementations. No perfect-freehand, 
 | [version_check](https://github.com/SergioBenitez/version_check) | 0.9.5 | MIT/Apache-2.0 | [notices](third_party/licenses/version_check-0.9.5/) |
 | [vswhom](https://github.com/nabijaczleweli/vswhom.rs) | 0.1.0 | MIT | [notices](third_party/licenses/vswhom-0.1.0/) |
 | [vswhom-sys](https://github.com/nabijaczleweli/vswhom-sys.rs) | 0.1.3 | MIT | [notices](third_party/licenses/vswhom-sys-0.1.3/) |
-| [want](https://github.com/seanmonstar/want) | 0.3.1 | MIT | [notices](third_party/licenses/want-0.3.1/) |
 | [wayland-backend](https://github.com/smithay/wayland-rs) | 0.3.17 | MIT | [notices](third_party/licenses/wayland-backend-0.3.17/) |
 | [wayland-client](https://github.com/smithay/wayland-rs) | 0.31.15 | MIT | [notices](third_party/licenses/wayland-client-0.31.15/) |
 | [wayland-csd-frame](https://github.com/rust-windowing/wayland-csd-frame) | 0.3.0 | MIT | [notices](third_party/licenses/wayland-csd-frame-0.3.0/) |

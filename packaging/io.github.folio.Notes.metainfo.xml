@@ -12,6 +12,9 @@
   <launchable type="desktop-id">io.github.folio.Notes.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="0.3.1" date="2026-12-18">
+      <description><p>Page navigation (type a page number, browse PDF sections), faster large-PDF scrolling with a prioritized page cache, smoother sidebar and banding-free blur, and clipboard paste from other apps in the Flatpak on KDE Plasma.</p></description>
+    </release>
     <release version="0.3.0" date="2026-12-06">
       <description><p>Comprehensive Linux and Windows bug-fixing and performance release: up to 4× faster bulk edits and undo, virtualized Pages sidebar and Font picker, fixed UI-scale double-scaling, Math panel LaTeX editing panic, Windows updater self-lock and font fallback, SQLite cross-page undo and search re-indexing, tablet cancellation and timestamp wrap fixes, and hardened offline recognition and Auto Math parsing.</p></description>
     </release>

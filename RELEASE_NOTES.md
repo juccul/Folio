@@ -1,3 +1,16 @@
+# Folio 0.3.1
+
+Both Linux and Windows move to 0.3.1 together, with page navigation for long documents, faster large-PDF scrolling and a Flatpak clipboard fix.
+
+- **Clipboard paste in Flatpak on KDE Plasma**: text, images and copied Folio objects from other Wayland apps paste again. Folio now reads the clipboard over its own Wayland connection where the compositor hides the clipboard-manager protocol from sandboxed apps.
+- **Page navigation**: click the footer's page count to type a page number and jump to it, and switch the pages sidebar to Sections to browse a PDF's chapters and sections and open them.
+- **Large PDFs and rendering**: contiguous pages stream straight from the renderer with instant cancellation on scroll jumps, a prioritized page cache with direction-aware lookahead shares previews with the sidebar, zooming out no longer flickers, and blurred bars no longer band.
+- **Interface polish**: the pages sidebar glides smoothly and opens on the current page, thumbnails lose their white corner rim, and the zoom label and tabs keep a steady width.
+
+Windows x64 setup EXE and portable ZIP, Linux x86_64 Flatpak (signed remote and bundle), Linux desktop archive, signed `folio-update.json`, checksums and complete corresponding source.
+
+Database schema remains 6 and document format remains 4. See [UPDATES.md](UPDATES.md) for installation and recovery.
+
 # Folio 0.3.0
 
 Both Linux and Windows move to 0.3.0 together, with a comprehensive bug-fixing and performance pass across the interface, ink engine, storage, export, recognition, and updaters.
