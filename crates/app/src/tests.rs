@@ -658,7 +658,8 @@ fn resize_and_rotation_handles_create_reversible_commands() {
         a.undo();
     }
     // Image side handles stretch only their axis about the opposite side,
-    // outward or inward.
+    // outward or inward, even when pressed off the handle's midpoint and
+    // dragged with drift along the other axis.
     let center = bounds.center();
     for (side, delta, size) in [
         (Point::new(bounds.max.x, center.y), Point::new(60., 25.), (160., 50.)),
@@ -667,8 +668,14 @@ fn resize_and_rotation_handles_create_reversible_commands() {
         (Point::new(center.x, bounds.min.y), Point::new(20., 30.), (100., 20.)),
     ] {
         a.session_mut().selection.insert(id);
-        let end = Point::new(side.x + delta.x, side.y + delta.y);
-        a.pointer(event(side, Phase::Down));
+        let off = if side.x == center.x {
+            Point::new(4., 0.)
+        } else {
+            Point::new(0., -4.)
+        };
+        let press = Point::new(side.x + off.x, side.y + off.y);
+        let end = Point::new(press.x + delta.x, press.y + delta.y);
+        a.pointer(event(press, Phase::Down));
         assert!(matches!(
             a.interaction,
             Some(Interaction::Resize { uniform: false, .. })

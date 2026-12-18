@@ -263,8 +263,10 @@ impl Controller {
                 uniform: image,
             });
         }
-        // Side midpoints are anchored at the opposite side. Their unchanged
-        // axis has no extent from the anchor, so only the other one scales.
+        // Side midpoints are anchored at the opposite side. The press point
+        // is pinned to the anchor on the unchanged axis so that axis has no
+        // extent and never scales: a press a few pixels off the midpoint
+        // would otherwise divide the pointer's drift along it by that offset.
         let center = bounds.center();
         let sides = [
             Point::new(center.x, bounds.min.y),
@@ -283,9 +285,15 @@ impl Controller {
                 drawn_sides[*i].distance(p) < 10. / zoom || side.distance(p) < 10. / zoom
             })
         {
+            let anchor = sides[(i + 2) % 4];
+            let start = if i % 2 == 0 {
+                Point::new(anchor.x, p.y)
+            } else {
+                Point::new(p.x, anchor.y)
+            };
             return Some(Interaction::Resize {
-                anchor: sides[(i + 2) % 4],
-                start: p,
+                anchor,
+                start,
                 end: p,
                 uniform: false,
             });
