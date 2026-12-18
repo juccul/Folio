@@ -1,3 +1,13 @@
+# Folio 0.3.2
+
+Both Linux and Windows move to 0.3.2 together with an image resizing fix.
+
+- **Image side handles**: stretching an image from a side handle changes only that side's axis again. A press a few pixels off the handle combined with slight pointer drift used to stretch or squash the other axis up to twentyfold while dragging and after release.
+
+Windows x64 setup EXE and portable ZIP, Linux x86_64 Flatpak (signed remote and bundle), Linux desktop archive, signed `folio-update.json`, checksums and complete corresponding source.
+
+Database schema remains 6 and document format remains 4. See [UPDATES.md](UPDATES.md) for installation and recovery.
+
 # Folio 0.3.1
 
 Both Linux and Windows move to 0.3.1 together, with page navigation for long documents, faster large-PDF scrolling and a Flatpak clipboard fix.
