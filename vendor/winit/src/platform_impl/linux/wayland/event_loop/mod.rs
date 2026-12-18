@@ -87,6 +87,7 @@ impl<T: 'static> EventLoop<T> {
         }
 
         let connection = map_err!(Connection::connect_to_env(), WaylandError::Connection)?;
+        crate::platform::wayland::set_shared_display(connection.backend().display_ptr().cast());
 
         let (globals, mut event_queue) =
             map_err!(globals::registry_queue_init(&connection), WaylandError::Global)?;

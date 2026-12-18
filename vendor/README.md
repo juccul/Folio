@@ -22,6 +22,13 @@ The workspace patches Rune's `rune-image` to `vendor/rune-image`, an unchanged c
 - `Cargo.toml`: the dependency versions Rune's workspace supplied, written out, and no workspace lints.
 - `src/pixels.rs`: fitted placement no longer clamps a drawn image to at least one point inside a frame narrower or shorter than a point (an image in a menu that grows from or shrinks to nothing), which panicked because `f32::clamp`'s lower bound passed its upper one.
 
+## arboard 3.7.0 (crates.io) — MIT OR Apache-2.0
+
+The workspace patches `arboard` to `vendor/arboard`, an unchanged copy except:
+
+- `src/platform/linux/wayland_seat.rs` with `linux/mod.rs`, `lib.rs` and `Cargo.toml`: `set_wayland_display` registers the window's `wl_display`, and the X11 fallback then reads the regular clipboard (text, HTML, PNG, file lists) through a `wl_data_device` on that connection first. Compositors hide the data-control protocols from sandboxed clients (KWin from Flatpak), and Xwayland only receives the Wayland clipboard while an X11 window has focus, so a Flatpak Folio could not paste from Wayland apps. Writes still go through X11, which the compositor forwards.
+- `vendor/winit` exposes the display as `winit::platform::wayland::shared_display()` (`src/platform/wayland.rs`, set in `wayland/event_loop/mod.rs`); Folio registers it in `crates/ui/src/shell.rs`.
+
 All original notices remain in these directories and `third_party/licenses`. Cargo.lock identifies exact versions.
 
 Reusable native controls refine existing hover styles rather than asserting that only one hover builder exists. This fixes debug-build panics when themed document tabs override the base control background. Existing hover properties are retained unless explicitly overridden.

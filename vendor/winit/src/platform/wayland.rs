@@ -23,6 +23,25 @@ use crate::window::{Window, WindowAttributes};
 
 pub use crate::window::Theme;
 
+static SHARED_DISPLAY: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Folio extension: the `wl_display` of the first Wayland event loop, for code without access
+/// to a window handle that must talk to the compositor on the window's connection (reading
+/// the clipboard with `wl_data_device`). The display stays open for the rest of the process.
+pub fn shared_display() -> Option<NonNull<c_void>> {
+    NonNull::new(SHARED_DISPLAY.load(std::sync::atomic::Ordering::Acquire))
+}
+
+pub(crate) fn set_shared_display(display: *mut c_void) {
+    let _ = SHARED_DISPLAY.compare_exchange(
+        std::ptr::null_mut(),
+        display,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
+}
+
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
 pub trait ActiveEventLoopExtWayland {
     /// True if the [`ActiveEventLoop`] uses Wayland.

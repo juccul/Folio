@@ -25,3 +25,7 @@ smallvec = "1"
 wgpu = { version = "~30.0.1", default-features = false }
 # Rune's winit, patched in the workspace with Folio's tablet extension.
 winit = { version = "0.30", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Rune's clipboard backend, patched in the workspace to read over the window's Wayland connection.
+arboard = { version = "3.7", default-features = false }

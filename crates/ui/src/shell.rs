@@ -230,6 +230,14 @@ fn no_init() -> AppState {
 fn setup(s: &mut AppState, waker: rune::Waker) {
     executor::set_waker(waker.clone());
     tablet::install(waker.clone());
+    // Sandboxed apps (Flatpak) cannot use Wayland's data-control clipboard, and Xwayland
+    // only sees the clipboard while an X11 window has focus, so the clipboard is read over
+    // the window's own connection.
+    #[cfg(target_os = "linux")]
+    if let Some(display) = winit::platform::wayland::shared_display() {
+        // SAFETY: winit keeps its display open for the rest of the process.
+        unsafe { arboard::set_wayland_display(display.as_ptr()) };
+    }
     let view = s.view.get_mut();
     view.controller.set_wakeup(waker.clone());
     view.updater.set_wakeup(waker);
