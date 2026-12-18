@@ -505,9 +505,12 @@ mod tests {
             assert_eq!(px[2], 255, "pure white channel must not speckle");
             assert_eq!(px[3], 255, "alpha preserved");
         }
+        // Unlike the CPU model, real GPUs split near, not at, 50/50 (RADV gives
+        // about 56/44): the 16-bit intermediate and the hardware's float-to-unorm
+        // rounding move the threshold. Without dithering one side would be empty.
         assert!(
-            lo > 1800 && hi > 1800,
-            "expected ~50/50 dither split, got lo={lo} hi={hi}"
+            lo > 1400 && hi > 1400,
+            "expected a near-even dither split, got lo={lo} hi={hi}"
         );
         drop(data);
         readback.unmap();
