@@ -35,6 +35,7 @@ mod navigation;
 mod notebook_setup;
 mod onboarding;
 mod ocr_setup;
+mod page_jump;
 mod page_size;
 mod paint;
 mod painting;
@@ -412,6 +413,13 @@ pub struct NotesView {
     modal_cursor: usize,
     /// The browser-style find bar, when open.
     find: Option<find::Find>,
+    /// The footer's page counter, while a page number is typed into it.
+    page_entry: Option<page_jump::PageEntry>,
+    /// The page sidebar lists the PDF's sections instead of its pages.
+    sections_open: bool,
+    sections: page_jump::Sections,
+    sections_scroll: ScrollHandle,
+    sections_followed: Option<(Id, usize)>,
     /// Keeps the highlighted picker row in view during keyboard navigation.
     picker_scroll: ScrollHandle,
     /// Scroll position of the Settings section, for its scrollbar.
@@ -685,6 +693,11 @@ impl NotesView {
             modal_error: None,
             modal_cursor: 0,
             find: None,
+            page_entry: None,
+            sections_open: false,
+            sections: Default::default(),
+            sections_scroll: ScrollHandle::keyed("section-list"),
+            sections_followed: None,
             picker_scroll: ScrollHandle::keyed("tab-picker-results"),
             settings_scroll: ScrollHandle::keyed("settings-section-scroll"),
             picker_query: String::new(),

@@ -407,6 +407,180 @@ fn read_ppm_header(reader: &mut impl BufRead) -> Result<Option<(usize, u32, u32)
     Ok(Some((channels, width, height)))
 }
 
+/// One entry of a PDF's outline (its bookmarks: chapters and sections).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineEntry {
+    /// Nesting depth; top-level entries are 0.
+    pub level: usize,
+    pub title: String,
+    /// The PDF page the entry points at (1-based, as [`PdfBackground::page`]),
+    /// or `None` when its destination cannot be resolved to a page.
+    pub page: Option<u32>,
+}
+
+/// Entries beyond this are ignored; nesting beyond this depth is skipped.
+const MAX_OUTLINE_ENTRIES: usize = 20_000;
+const MAX_OUTLINE_DEPTH: usize = 32;
+
+/// Reads the outline of the PDF asset `asset` in `assets`. A PDF without one
+/// gives an empty list. Malformed entries are skipped rather than failing
+/// the whole outline.
+pub fn outline(assets: &Path, asset: &str) -> Result<Vec<OutlineEntry>, Error> {
+    let path = checked_asset(assets, asset)?;
+    let document = lopdf::Document::load(&path).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(read_outline(&document))
+}
+
+fn read_outline(document: &lopdf::Document) -> Vec<OutlineEntry> {
+    use lopdf::Object;
+    use std::collections::{HashMap, HashSet};
+    let deref = |object: &Object| -> Option<Object> {
+        let mut object = object.clone();
+        for _ in 0..8 {
+            match object {
+                Object::Reference(id) => object = document.get_object(id).ok()?.clone(),
+                other => return Some(other),
+            }
+        }
+        None
+    };
+    let get = |dict: &lopdf::Dictionary, key: &[u8]| dict.get(key).ok().and_then(deref);
+    let Ok(catalog) = document.catalog() else {
+        return Vec::new();
+    };
+    let Some(Object::Dictionary(root)) = get(catalog, b"Outlines") else {
+        return Vec::new();
+    };
+    let pages: HashMap<lopdf::ObjectId, u32> = document
+        .get_pages()
+        .into_iter()
+        .map(|(number, id)| (id, number))
+        .collect();
+    let page_count = pages.len() as u32;
+    // Named destinations: the old /Dests dictionary and the /Names name tree.
+    let mut named: HashMap<Vec<u8>, Object> = HashMap::new();
+    if let Some(Object::Dictionary(dests)) = get(catalog, b"Dests") {
+        for (key, value) in dests.iter() {
+            named.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(Object::Dictionary(names)) = get(catalog, b"Names")
+        && let Some(Object::Dictionary(tree)) = get(&names, b"Dests")
+    {
+        let mut stack = vec![(tree, 0)];
+        let mut visited = 0;
+        while let Some((node, depth)) = stack.pop() {
+            visited += 1;
+            if visited > 100_000 || depth > MAX_OUTLINE_DEPTH {
+                break;
+            }
+            if let Some(Object::Array(pairs)) = get(&node, b"Names") {
+                for pair in pairs.chunks(2) {
+                    if let [key, value] = pair
+                        && let Some(Object::String(key, _)) = deref(key)
+                    {
+                        named.insert(key, value.clone());
+                    }
+                }
+            }
+            if let Some(Object::Array(kids)) = get(&node, b"Kids") {
+                for kid in &kids {
+                    if let Some(Object::Dictionary(kid)) = deref(kid) {
+                        stack.push((kid, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    let destination_page = |destination: &Object| -> Option<u32> {
+        let mut destination = deref(destination)?;
+        for _ in 0..8 {
+            destination = match destination {
+                Object::Array(items) => {
+                    return match items.first()? {
+                        Object::Reference(id) => pages.get(id).copied(),
+                        // Some writers use a 0-based page index.
+                        Object::Integer(index) => u32::try_from(*index)
+                            .ok()
+                            .map(|i| i + 1)
+                            .filter(|n| *n <= page_count),
+                        _ => None,
+                    };
+                }
+                Object::Dictionary(dict) => get(&dict, b"D")?,
+                Object::String(key, _) | Object::Name(key) => deref(named.get(&key)?)?,
+                _ => return None,
+            };
+        }
+        None
+    };
+    let item_page = |item: &lopdf::Dictionary| -> Option<u32> {
+        if let Ok(destination) = item.get(b"Dest") {
+            return destination_page(destination);
+        }
+        let Some(Object::Dictionary(action)) = get(item, b"A") else {
+            return None;
+        };
+        match get(&action, b"S") {
+            Some(Object::Name(kind)) if kind == b"GoTo" => destination_page(action.get(b"D").ok()?),
+            _ => None,
+        }
+    };
+    let title = |item: &lopdf::Dictionary| -> String {
+        let Some(object) = get(item, b"Title") else {
+            return String::new();
+        };
+        let text = lopdf::decode_text_string(&object).unwrap_or_else(|_| {
+            object
+                .as_str()
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .unwrap_or_default()
+        });
+        // Titles often carry line breaks and padding from the source.
+        text.trim_start_matches('\u{feff}')
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut entries = Vec::new();
+    let mut seen: HashSet<lopdf::ObjectId> = HashSet::new();
+    // Depth-first in reading order: (the next sibling to visit, its level).
+    let mut stack: Vec<(Object, usize)> = root
+        .get(b"First")
+        .ok()
+        .map(|first| vec![(first.clone(), 0)])
+        .unwrap_or_default();
+    while let Some((node, level)) = stack.pop() {
+        if entries.len() >= MAX_OUTLINE_ENTRIES {
+            break;
+        }
+        // Items are indirect objects; a cycle among them must not loop.
+        if let Object::Reference(id) = node
+            && !seen.insert(id)
+        {
+            continue;
+        }
+        let Some(Object::Dictionary(item)) = deref(&node) else {
+            continue;
+        };
+        if let Ok(next) = item.get(b"Next") {
+            stack.push((next.clone(), level));
+        }
+        if level < MAX_OUTLINE_DEPTH
+            && let Ok(first) = item.get(b"First")
+        {
+            stack.push((first.clone(), level + 1));
+        }
+        let title = title(&item);
+        let page = item_page(&item);
+        if !title.is_empty() || page.is_some() {
+            entries.push(OutlineEntry { level, title, page });
+        }
+    }
+    entries
+}
+
 fn checked_asset(assets: &Path, name: &str) -> Result<std::path::PathBuf, Error> {
     let p = Path::new(name);
     let mut components = p.components();
@@ -439,6 +613,48 @@ mod tests {
         let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>parent});
         doc.trailer.set("Root", catalog);
         doc
+    }
+    #[test]
+    fn outline_resolves_direct_named_and_action_destinations() {
+        let mut doc = source(4);
+        let ids = doc.get_pages();
+        let outlines = doc.new_object_id();
+        let (one, one_one, two) = (doc.new_object_id(), doc.new_object_id(), doc.new_object_id());
+        // A direct destination with a padded, multi-line title.
+        doc.set_object(one, dictionary! {
+            "Title" => Object::string_literal("  Chapter\n 1 "), "Parent" => outlines,
+            "Dest" => vec![ids[&1].into(), "Fit".into()],
+            "First" => one_one, "Last" => one_one, "Next" => two,
+        });
+        // A GoTo action to a name in the /Names tree, titled in UTF-16.
+        doc.set_object(one_one, dictionary! {
+            "Title" => lopdf::text_string("Über 1.1"), "Parent" => one,
+            "A" => dictionary! {"S" => "GoTo", "D" => Object::string_literal("sec")},
+        });
+        // A name in the old /Dests dictionary; its Next loops back to the
+        // first item, which must not repeat it.
+        doc.set_object(two, dictionary! {
+            "Title" => Object::string_literal("Chapter 2"), "Parent" => outlines,
+            "Dest" => "ch2", "Prev" => one, "Next" => one,
+        });
+        doc.set_object(outlines, dictionary! {"Type" => "Outlines", "First" => one, "Last" => two});
+        let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let catalog = doc.get_dictionary_mut(root).unwrap();
+        catalog.set("Outlines", outlines);
+        catalog.set("Dests", dictionary! {"ch2" => vec![ids[&4].into(), "Fit".into()]});
+        catalog.set("Names", dictionary! {"Dests" => dictionary! {
+            "Names" => vec![Object::string_literal("sec"), dictionary! {"D" => vec![ids[&2].into(), "Fit".into()]}.into()],
+        }});
+        let entry = |level, title: &str, page| OutlineEntry { level, title: title.into(), page };
+        assert_eq!(
+            read_outline(&doc),
+            vec![
+                entry(0, "Chapter 1", Some(1)),
+                entry(1, "Über 1.1", Some(2)),
+                entry(0, "Chapter 2", Some(4)),
+            ]
+        );
+        assert!(read_outline(&source(2)).is_empty());
     }
     #[test]
     fn crop_and_rotation_have_matching_preview_dimensions_and_page_order() {

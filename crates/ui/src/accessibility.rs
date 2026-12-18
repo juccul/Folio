@@ -211,7 +211,7 @@ pub(super) fn semantics(key: &str) -> Semantics {
     }
     if matches!(
         key,
-        "favorite-note" | "refine" | "more" | "export" | "pen-options" | "pages" | "page-count"
+        "favorite-note" | "refine" | "more" | "export" | "pen-options" | "pages"
     ) {
         return Semantics {
             toggle: true,

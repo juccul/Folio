@@ -2634,6 +2634,9 @@ impl NotesView {
             self.pages_followed = Some(follow);
             self.pages_scroll.center_item(current, glide);
         }
+        // PDF documents can list their outline instead of their pages.
+        let has_pdf = self.has_pdf_pages();
+        let sections = self.sections_open && has_pdf;
         let rows = virtual_list(
             "page-list",
             total,
@@ -2873,7 +2876,7 @@ impl NotesView {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Pages"),
+                                    .child(if sections { "Sections" } else { "Pages" }),
                             )
                             .child(
                                 div()
@@ -2883,6 +2886,22 @@ impl NotesView {
                                     .child(format!("{} of {total}", current + 1)),
                             ),
                     )
+                    .when(has_pdf, |header| {
+                        header.child(
+                            self.icon_button(
+                                "toggle-sections",
+                                if sections { "Show pages" } else { "Show PDF sections" },
+                                if sections { Icon::Page } else { Icon::List },
+                                false,
+                                cx,
+                                |this, _, _| {
+                                    this.sections_open = !this.sections_open;
+                                    this.sections_followed = None;
+                                },
+                            )
+                            .size(rems(1.75)),
+                        )
+                    })
                     .child(
                         self.icon_button(
                             "page-options-panel",
@@ -2911,7 +2930,12 @@ impl NotesView {
                         .size(rems(1.75)),
                     ),
             )
-            .child(rows)
+            .child(if sections {
+                self.painter.sync_pdf_thumbnails(Vec::new(), 384);
+                self.sections_list(cx)
+            } else {
+                rows
+            })
             .child(
                 div()
                     .p_2()
@@ -2970,19 +2994,33 @@ impl NotesView {
                 )
                 .size(rems(1.75)),
             )
-            .child(
-                self.control(
-                    "page-count",
-                    format!("{} / {}", page + 1, total),
-                    rolling_text("page-count", &format!("{} / {}", page + 1, total), page as f64)
-                        .into_any_element(),
-                    self.pages_open,
-                    cx,
-                    |this, _, _| this.pages_open = !this.pages_open,
-                )
-                .text_sm()
-                .py_1(),
-            )
+            .child(match &self.page_entry {
+                // Typing a page number and pressing Enter goes there.
+                Some(entry) => div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_sm()
+                    .child(div().w(rems(3.25)).child(entry.field.render()))
+                    .child(
+                        div()
+                            .text_color(rgb(theme.secondary()))
+                            .child(format!("/ {total}")),
+                    ),
+                None => div().child(
+                    self.control(
+                        "page-count",
+                        format!("Page {} of {total}, go to page…", page + 1),
+                        rolling_text("page-count", &format!("{} / {}", page + 1, total), page as f64)
+                            .into_any_element(),
+                        false,
+                        cx,
+                        |this, window, cx| this.open_page_entry(window, cx),
+                    )
+                    .text_sm()
+                    .py_1(),
+                ),
+            })
             .child(
                 self.icon_button(
                     "next-page",

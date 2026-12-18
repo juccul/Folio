@@ -77,6 +77,7 @@ impl NotesView {
             }
         }
         self.release_hidden_resources(window, cx);
+        self.sync_page_entry(window);
         self.controller.refresh_default_ink();
         self.apply_equation_result(window, cx);
         self.cancel_region_after_navigation();
