@@ -337,8 +337,13 @@ impl Planner {
         // Round up so every cached image has at least one texel per device pixel.
         let density = (density * 2.).ceil() / 2.;
         let stride = BATCH_SIZE;
+        // Runs grow through the page order, which still holds the raw ink
+        // behind snapped shapes and converted equations; it must stay unseen.
+        let hidden = page.hidden_sources();
         let eligible = |object: &Object| {
-            matches!(object, Object::Stroke(_)) && !excluded.contains(&object.id())
+            matches!(object, Object::Stroke(_))
+                && !excluded.contains(&object.id())
+                && !hidden.contains(&object.id())
         };
         let at = |rank: usize| page.order.get(rank).and_then(|id| page.objects.get(id));
         let mut used = HashSet::new();
@@ -498,6 +503,27 @@ mod tests {
         let full = batches(&objects, &excluded, theme(), 1.25);
         assert_eq!(partial[0].0, 0..15);
         assert!(partial[0].1.matches(&full[0].1) && partial[1].1.matches(&full[1].1));
+        // Ink replaced by a snapped shape is never drawn with its neighbors.
+        let source = objects[10].id();
+        objects[11] = Arc::new(Object::Shape(Shape {
+            id: Id::new_v4(),
+            kind: ShapeKind::Line,
+            vertices: vec![Point::new(0., 0.), Point::new(20., 0.)],
+            style: PenStyle::default(),
+            transform: Transform::default(),
+            source_strokes: vec![source],
+        }));
+        let page = test_page(&objects);
+        let ranks = (0..objects.len()).filter(|i| *i != 10).collect::<Vec<_>>();
+        let visible = ranks.iter().map(|i| objects[*i].clone()).collect::<Vec<_>>();
+        let planned =
+            Planner::default().batches(&page, &visible, &ranks, &excluded, theme(), 1.25, None);
+        assert_eq!(planned[0].0, 0..10);
+        assert!(
+            planned
+                .iter()
+                .all(|(_, batch)| batch.objects.iter().all(|o| o.id() != source))
+        );
     }
     #[test]
     fn identity_theme_density_and_geometry_invalidate_cached_batches() {
