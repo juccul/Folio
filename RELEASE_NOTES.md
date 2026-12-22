@@ -1,3 +1,14 @@
+# Folio 0.3.3
+
+Both Linux and Windows move to 0.3.3 together with a shapes menu and a fix for snapped shapes.
+
+- **Shapes menu**: a new Shapes button in the toolbar adds a line, arrow, rectangle, square, circle, ellipse, triangle or diamond with one click, in the current ink and already selected to move, resize or rotate. Draw freehand (S) is in the same menu.
+- **Snapped shapes**: on pages with several pen strokes, the original stroke no longer shows on top of the shape it snapped to, or of handwriting converted to text or math.
+
+Windows x64 setup EXE and portable ZIP, Linux x86_64 Flatpak (signed remote and bundle), Linux desktop archive, signed `folio-update.json`, checksums and complete corresponding source.
+
+Database schema remains 6 and document format remains 4. See [UPDATES.md](UPDATES.md) for installation and recovery.
+
 # Folio 0.3.2
 
 Both Linux and Windows move to 0.3.2 together with an image resizing fix.
