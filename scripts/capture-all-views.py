@@ -372,7 +372,7 @@ def capture_session(args):
                         capture('pen-presets', lambda: sequence(editor, 'Pen · P', 'Pen settings and presets'))
                         capture('pen-rename-preset', lambda: sequence(editor, 'Pen · P', 'Pen settings and presets', 'Rename'))
                         capture('eraser-settings', lambda: sequence(editor, 'Eraser · E', 'Eraser modes and size'))
-                        capture('shape-tool', lambda: sequence(editor, 'Shapes · S'))
+                        capture('shape-tool', lambda: sequence(editor, 'Shapes', 'Draw shapes freehand · S'))
                         for name, label in [('export-original', 'Original colors'), ('export-visible', 'Visible appearance'), ('export-print', 'Light paper for printing')]:
                             capture(name, lambda label=label: sequence(editor, 'Export document', label))
                         capture('math-solution', lambda: sequence(lambda: more('Math and handwriting'), 'Math solver'))

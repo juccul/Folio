@@ -2434,6 +2434,18 @@ impl NotesView {
                 move |this, _, _| this.select_tool(tool),
             ));
         }
+        let shapes_open = self
+            .tool_menu
+            .is_some_and(|(menu, _)| menu == ToolMenu::Shapes);
+        tools = tools.child(self.tool_button(
+            "shape-options",
+            "Shapes",
+            Icon::Shapes,
+            self.controller.tool == Tool::Shape,
+            self.controller.tool == Tool::Shape || shapes_open,
+            cx,
+            |this, window, cx| this.toggle_tool_menu(ToolMenu::Shapes, window, cx),
+        ));
         let insert = div()
             .flex()
             .items_center()
@@ -2448,10 +2460,8 @@ impl NotesView {
                 "insert-options",
                 "Insert",
                 insert.into_any_element(),
-                self.controller.tool == Tool::Shape
-                    || self
-                        .tool_menu
-                        .is_some_and(|(menu, _)| menu == ToolMenu::Insert),
+                self.tool_menu
+                    .is_some_and(|(menu, _)| menu == ToolMenu::Insert),
                 cx,
                 |this, window, cx| this.toggle_tool_menu(ToolMenu::Insert, window, cx),
             ),

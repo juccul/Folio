@@ -1,9 +1,11 @@
 //! Compact editor dropdowns, anchored to their toolbar controls in window coordinates.
 use super::*;
+use folio_document::ShapeKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolMenu {
     Selection,
+    Shapes,
     Insert,
     Width,
     Color,
@@ -12,10 +14,22 @@ pub(super) enum ToolMenu {
 const INK_SWATCHES: [u32; 8] = [
     0x171717, 0x5f6368, 0x1f5fbf, 0x2e7d32, 0xc62828, 0xef6c00, 0x6a1b9a, 0x00838f,
 ];
+/// Ready-made shapes in the Shapes menu.
+const SHAPES: [(&str, &str, Icon, ShapeKind); 8] = [
+    ("add-shape-line", "line", Icon::ShapeLine, ShapeKind::Line),
+    ("add-shape-arrow", "arrow", Icon::ShapeArrow, ShapeKind::Arrow),
+    ("add-shape-rectangle", "rectangle", Icon::ShapeRectangle, ShapeKind::Rectangle),
+    ("add-shape-square", "square", Icon::ShapeSquare, ShapeKind::Square),
+    ("add-shape-circle", "circle", Icon::ShapeCircle, ShapeKind::Circle),
+    ("add-shape-ellipse", "ellipse", Icon::ShapeEllipse, ShapeKind::Ellipse),
+    ("add-shape-triangle", "triangle", Icon::ShapeTriangle, ShapeKind::Triangle),
+    ("add-shape-diamond", "diamond", Icon::ShapeDiamond, ShapeKind::Diamond),
+];
 impl ToolMenu {
     fn anchor(self) -> &'static str {
         match self {
             Self::Selection => "select-options",
+            Self::Shapes => "shape-options",
             Self::Insert => "insert-options",
             Self::Width => "width-options",
             Self::Color => "custom-color",
@@ -24,6 +38,7 @@ impl ToolMenu {
     fn title(self) -> &'static str {
         match self {
             Self::Selection => "Selection tools",
+            Self::Shapes => "Shapes",
             Self::Insert => "Insert",
             Self::Width => "Stroke width",
             Self::Color => "Ink color",
@@ -189,13 +204,41 @@ impl NotesView {
                     );
                 }
             }
-            ToolMenu::Insert => {
+            ToolMenu::Shapes => {
+                // Click a shape to add it to the page.
+                for row in SHAPES.chunks(4) {
+                    let mut shapes = div().flex().gap_1().px_1();
+                    for &(id, label, glyph, kind) in row {
+                        shapes = shapes.child(
+                            self.control(
+                                id,
+                                format!("Add {label}"),
+                                icon(glyph, theme.ink).into_any_element(),
+                                false,
+                                cx,
+                                move |this, w, cx| {
+                                    this.dismiss_popovers();
+                                    this.region_selection = None;
+                                    this.controller.add_shape(kind);
+                                    this.focus.focus(w);
+                                    cx.notify();
+                                },
+                            )
+                            .flex_1()
+                            .min_w_0()
+                            .h(rems(2.75))
+                            .p_1(),
+                        );
+                    }
+                    panel = panel.child(shapes);
+                }
                 panel = panel
+                    .child(document_actions::separator(theme))
                     .child(self.menu_row(
                         "shape",
-                        "Shapes · S".into(),
-                        div().child("Shapes"),
-                        Icon::Shapes,
+                        "Draw shapes freehand · S".into(),
+                        div().child("Draw freehand"),
+                        Icon::Pencil,
                         theme.muted,
                         Some(super::keycap("S", theme).text_xs().into_any_element()),
                         cx,
@@ -203,7 +246,10 @@ impl NotesView {
                             this.focus.focus(w);
                             this.select_tool(Tool::Shape);
                         },
-                    ))
+                    ));
+            }
+            ToolMenu::Insert => {
+                panel = panel
                     .child(self.menu_row(
                         "toolbar-image",
                         "Insert image or PDF…".into(),

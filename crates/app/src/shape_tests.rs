@@ -433,3 +433,42 @@ fn failed_hold_is_not_retried_until_pen_moves() {
         finish(app, Point::new(180., 40.));
     });
 }
+#[test]
+fn menu_shapes_are_added_selected_in_view_and_undo_in_one_step() {
+    with_app(|app| {
+        app.view_size = Point::new(900., 700.);
+        app.set_tool(Tool::Pen);
+        let page = Rect::new(
+            0.,
+            0.,
+            app.page().properties.width,
+            app.page().properties.height,
+        );
+        let mut centers: Vec<Point> = vec![];
+        for kind in [
+            ShapeKind::Line,
+            ShapeKind::Arrow,
+            ShapeKind::Rectangle,
+            ShapeKind::Square,
+            ShapeKind::Circle,
+            ShapeKind::Ellipse,
+            ShapeKind::Triangle,
+            ShapeKind::Diamond,
+        ] {
+            app.add_shape(kind);
+            let id = *app.session().selection.iter().next().unwrap();
+            let object = app.page().objects[&id].clone();
+            assert!(matches!(object.as_ref(), Object::Shape(s) if s.kind == kind));
+            let center = object.bounds().center();
+            assert!(page.contains(center));
+            assert!(centers.iter().all(|c| c.distance(center) > 1.), "{kind:?}");
+            centers.push(center);
+        }
+        assert_eq!(app.tool, Tool::Lasso);
+        app.session().document.validate().unwrap();
+        app.undo();
+        assert_eq!(shapes(app).len(), 7);
+        app.clear_selection();
+        assert_eq!(app.tool, Tool::Pen);
+    });
+}

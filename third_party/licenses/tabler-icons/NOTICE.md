@@ -14,6 +14,8 @@ The scissors icon (`Cut.svg`) is an original Folio drawing in the same line styl
 
 The marker icon is an original Folio drawing in the same line style, licensed under GPL-3.0-or-later. It keeps a distinct silhouette from the stock highlighter.
 
+The shape menu icons (`Shape*.svg`) are original Folio drawings in the same line style, licensed under GPL-3.0-or-later.
+
 The filled favorite state in `StarFilled.svg` is derived from the existing `star.svg` geometry, filled and closed rather than stroked.
 
 ## Source mapping
