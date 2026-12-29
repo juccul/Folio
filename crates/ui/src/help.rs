@@ -11,7 +11,7 @@ impl NotesView {
             ("Pen · Eraser · Lasso · Pan", "P · E · L · H", None),
             ("Text · Shapes", "T · S", None),
             (
-                "Tool wheel: click or tap a tool; choose its tools in Settings › Writing",
+                "Tool wheel: click a tool, or hold, point and let go; choose its tools in Settings › Writing",
                 "W",
                 Some("Also the pen's lower button, or a pad button set to wheel"),
             ),

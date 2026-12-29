@@ -2194,6 +2194,19 @@ impl NotesView {
         {
             return;
         }
+        // Letting go of the wheel's button chooses the tool pointed at.
+        if let Some(button) = event.button
+            && !event.pressed
+            && self
+                .controller
+                .settings
+                .pad_buttons
+                .get(button as usize)
+                .is_some_and(|slug| slug == "wheel")
+        {
+            self.release_tool_wheel(self.mouse_position, window, cx);
+            return;
+        }
         let pad = folio_input::PadInput::default();
         let action = match event.button {
             Some(button) => {

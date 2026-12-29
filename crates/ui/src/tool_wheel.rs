@@ -1,7 +1,9 @@
 //! A radial tool picker: press W, the pen's lower barrel button or a
 //! tablet-pad button set to `wheel`. Pointing at a tool highlights it;
-//! clicking or tapping it, or Enter on a focused tool, chooses it. Escape,
-//! W, the barrel button or a press elsewhere closes the wheel.
+//! clicking or tapping it, or Enter on a focused tool, chooses it. So does
+//! holding the key or button that opened the wheel, pointing at a tool and
+//! letting go; a quick press leaves the wheel open. Escape, W, the barrel
+//! button or a press elsewhere closes it.
 use super::*;
 use std::f32::consts::{PI, TAU};
 
@@ -66,6 +68,8 @@ pub(super) fn ink_tool_icon(tool: InkTool) -> Icon {
 pub(super) struct ToolWheel {
     /// Center in window coordinates.
     center: Point<Pixels>,
+    /// Where the pointer was when the wheel opened.
+    opened_at: Point<Pixels>,
     /// The tool slot the pointer points at, before it reaches the ring.
     aimed: Option<usize>,
     /// The pointer's clockwise angle from the top while it aims.
@@ -320,6 +324,23 @@ fn placement(at: Point<Pixels>, window: Size<Pixels>, scale: f32, radius: f32) -
     point(clamp(at.x, window.width), clamp(at.y, window.height))
 }
 
+/// The slot chosen by letting go at `at` of the key or button that opened the
+/// wheel. None until the pointer has moved: a quick press leaves the wheel
+/// open, also where the window's edge put its center away from the pointer.
+fn released_slot(
+    opened_at: Point<Pixels>,
+    center: Point<Pixels>,
+    at: Point<Pixels>,
+    count: usize,
+) -> Option<usize> {
+    let from = |origin: Point<Pixels>| (f32::from(at.x - origin.x), f32::from(at.y - origin.y));
+    let (x, y) = from(opened_at);
+    if x.hypot(y) < DEAD_ZONE {
+        return None;
+    }
+    aim(from(center), 1., count).map(|(slot, _)| slot)
+}
+
 /// The point `radius` from `center` at clockwise `angle` from the top.
 fn polar(center: Point<Pixels>, radius: f32, angle: f32) -> Point<Pixels> {
     point(
@@ -367,7 +388,8 @@ struct Segment {
 
 impl NotesView {
     /// The pen's lower barrel button opens and closes the wheel at the pen,
-    /// unless that is turned off in Settings. Returns whether the wheel used
+    /// and letting go of it chooses the tool the pen points at, unless that
+    /// is turned off in Settings. Returns whether the wheel used
     /// this tablet frame.
     pub(super) fn pen_tool_wheel(
         &mut self,
@@ -383,8 +405,11 @@ impl NotesView {
         }
         match barrel(previous, event.buttons) {
             Some(Barrel::Pressed) => self.toggle_tool_wheel(event.position, window, cx),
-            Some(Barrel::Released) => {}
-            None => return false,
+            Some(Barrel::Released) => self.release_tool_wheel(event.position, window, cx),
+            None => {
+                self.aim_tool_wheel(event.position, cx);
+                return false;
+            }
         }
         true
     }
@@ -420,6 +445,7 @@ impl NotesView {
         let center = placement(at, window.viewport_size(), 1., layout.radius);
         self.tool_wheel = Some(ToolWheel {
             center,
+            opened_at: pointer,
             aimed: None,
             pointing: None,
             keyboard: false,
@@ -434,6 +460,24 @@ impl NotesView {
         self.focus.focus(window);
         self.menu_focus = Some(current.key().into());
         cx.notify();
+    }
+    /// The key or button that opened the wheel was let go at `at`: choose the
+    /// tool pointed at, or leave the wheel open if there is none.
+    pub(super) fn release_tool_wheel(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(wheel) = self.tool_wheel else {
+            return;
+        };
+        let tools = self.wheel_tools();
+        if let Some(slot) = released_slot(wheel.opened_at, wheel.center, at, tools.len())
+            && self.wheel_slot_enabled(tools[slot])
+        {
+            self.choose_wheel_tool(tools[slot], window, cx);
+        }
     }
     /// The pen type the wheel's generic `Pen` slot switches to.
     fn wheel_pen_ink(&self, tools: &[WheelTool]) -> InkTool {
@@ -468,7 +512,7 @@ impl NotesView {
         cx.notify();
     }
     /// Track the pointer or hovering pen to highlight the tool it points
-    /// at; only a press chooses.
+    /// at; a press or letting go of the opening button chooses.
     fn aim_tool_wheel(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let count = self.wheel_tools().len();
         let Some(wheel) = &mut self.tool_wheel else {
@@ -917,6 +961,20 @@ mod tests {
             WheelTool::pen_ink(&WheelTool::ALL, Highlighter, &recent),
             Fountain
         );
+    }
+    #[test]
+    fn letting_go_chooses_only_after_pointing_at_a_tool() {
+        let center = point(px(200.), px(200.));
+        let released = |opened_at, x, y| released_slot(opened_at, center, point(px(x), px(y)), 4);
+        assert_eq!(released(center, 200., 200.), None);
+        assert_eq!(released(center, 270., 200.), Some(1));
+        // Pointing past the ring still counts.
+        assert_eq!(released(center, 200., 500.), Some(2));
+        // The wheel opened away from a pointer at the window's edge.
+        let edge = point(px(90.), px(200.));
+        assert_eq!(released(edge, 92., 201.), None);
+        assert_eq!(released(edge, 130., 200.), Some(3));
+        assert_eq!(released(edge, 195., 200.), None);
     }
     #[test]
     fn wheel_stays_inside_the_window() {
