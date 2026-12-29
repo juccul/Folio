@@ -25,6 +25,13 @@ const SHAPES: [(&str, &str, Icon, ShapeKind); 8] = [
     ("add-shape-triangle", "triangle", Icon::ShapeTriangle, ShapeKind::Triangle),
     ("add-shape-diamond", "diamond", Icon::ShapeDiamond, ShapeKind::Diamond),
 ];
+/// The toolbar icon of the shape tool placing `kind`, or drawing freehand.
+pub(super) fn shape_icon(kind: Option<ShapeKind>) -> Icon {
+    SHAPES
+        .iter()
+        .find(|(.., shape)| Some(*shape) == kind)
+        .map_or(Icon::Shapes, |&(_, _, icon, _)| icon)
+}
 impl ToolMenu {
     fn anchor(self) -> &'static str {
         match self {
@@ -205,21 +212,23 @@ impl NotesView {
                 }
             }
             ToolMenu::Shapes => {
-                // Click a shape to add it to the page.
+                // Choose a shape, then drag on the page to draw it.
+                let chosen = (self.controller.tool == Tool::Shape)
+                    .then_some(self.controller.shape_kind)
+                    .flatten();
                 for row in SHAPES.chunks(4) {
                     let mut shapes = div().flex().gap_1().px_1();
                     for &(id, label, glyph, kind) in row {
                         shapes = shapes.child(
                             self.control(
                                 id,
-                                format!("Add {label}"),
+                                format!("Draw {label}"),
                                 icon(glyph, theme.ink).into_any_element(),
-                                false,
+                                chosen == Some(kind),
                                 cx,
                                 move |this, w, cx| {
-                                    this.dismiss_popovers();
-                                    this.region_selection = None;
-                                    this.controller.add_shape(kind);
+                                    this.select_tool(Tool::Shape);
+                                    this.controller.choose_shape(kind);
                                     this.focus.focus(w);
                                     cx.notify();
                                 },

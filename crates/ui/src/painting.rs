@@ -1746,6 +1746,23 @@ impl Painter {
                             }
                         }
                     }
+                    Interaction::Shape { .. } => {
+                        if let Some(vertices) = controller.dragged_shape() {
+                            let style = &controller.style;
+                            let color = alpha(
+                                self.display_color(style.color.rgb(), canvas_theme),
+                                style.opacity,
+                            );
+                            let centreline = vertices
+                                .into_iter()
+                                .map(|position| PathPoint {
+                                    position,
+                                    radius: style.width / 2.,
+                                })
+                                .collect::<Vec<_>>();
+                            paint_ink(window, &centreline, world, color, &mut self.outline_scratch);
+                        }
+                    }
                     Interaction::Lasso { points } => {
                         if let Some(path) = line_path(points, 1.2, true) {
                             window.paint_path(

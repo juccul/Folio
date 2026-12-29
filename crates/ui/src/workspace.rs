@@ -2440,7 +2440,11 @@ impl NotesView {
         tools = tools.child(self.tool_button(
             "shape-options",
             "Shapes",
-            Icon::Shapes,
+            toolbar_menu::shape_icon(
+                self.controller
+                    .shape_kind
+                    .filter(|_| self.controller.tool == Tool::Shape),
+            ),
             self.controller.tool == Tool::Shape,
             self.controller.tool == Tool::Shape || shapes_open,
             cx,

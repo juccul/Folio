@@ -434,18 +434,16 @@ fn failed_hold_is_not_retried_until_pen_moves() {
     });
 }
 #[test]
-fn menu_shapes_are_added_selected_in_view_and_undo_in_one_step() {
+fn menu_shapes_are_placed_by_dragging_and_undo_in_one_step() {
     with_app(|app| {
-        app.view_size = Point::new(900., 700.);
-        app.set_tool(Tool::Pen);
-        let page = Rect::new(
-            0.,
-            0.,
-            app.page().properties.width,
-            app.page().properties.height,
-        );
-        let mut centers: Vec<Point> = vec![];
-        for kind in [
+        let drag = |app: &mut Controller, from: Point, to: Point| {
+            app.pointer(event(app, from, Phase::Down));
+            app.pointer(event(app, from.lerp(to, 0.5), Phase::Move));
+            app.pointer(event(app, to, Phase::Move));
+            finish(app, to);
+        };
+        let (from, to) = (Point::new(300., 200.), Point::new(180., 260.));
+        for (count, kind) in [
             ShapeKind::Line,
             ShapeKind::Arrow,
             ShapeKind::Rectangle,
@@ -454,21 +452,60 @@ fn menu_shapes_are_added_selected_in_view_and_undo_in_one_step() {
             ShapeKind::Ellipse,
             ShapeKind::Triangle,
             ShapeKind::Diamond,
-        ] {
-            app.add_shape(kind);
-            let id = *app.session().selection.iter().next().unwrap();
-            let object = app.page().objects[&id].clone();
-            assert!(matches!(object.as_ref(), Object::Shape(s) if s.kind == kind));
-            let center = object.bounds().center();
-            assert!(page.contains(center));
-            assert!(centers.iter().all(|c| c.distance(center) > 1.), "{kind:?}");
-            centers.push(center);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.choose_shape(kind);
+            assert_eq!(shapes(app).len(), count, "choosing adds nothing");
+            // A tap places nothing.
+            drag(app, from, from);
+            assert_eq!(shapes(app).len(), count);
+            drag(app, from, to);
+            assert_eq!(shapes(app).len(), count + 1);
+            // The placed shape is selected, ready to adjust.
+            let shape = *shapes(app).iter().find(|s| s.kind == kind).unwrap();
+            assert_eq!(app.tool, Tool::Lasso);
+            assert_eq!(app.session().selection, HashSet::from([shape.id]));
+            let r = Rect::from_points(shape.vertices.iter().copied());
+            let near = |a: f32, b: f32| (a - b).abs() < 0.1;
+            match kind {
+                // Drawn from the press to the release.
+                ShapeKind::Line | ShapeKind::Arrow => {
+                    assert!(shape.vertices[0].distance(from) < 0.1);
+                    assert!(shape.vertices[1].distance(to) < 0.1);
+                }
+                ShapeKind::Square | ShapeKind::Circle => {
+                    assert!(near(r.width(), 120.) && near(r.height(), 120.));
+                    assert!(near(r.max.x, 300.) && near(r.min.y, 200.));
+                }
+                _ => assert!(r.min.distance(Point::new(180., 200.)) < 0.1
+                    && r.max.distance(Point::new(300., 260.)) < 0.1),
+            }
         }
-        assert_eq!(app.tool, Tool::Lasso);
+        // Even sides give way to the page edge.
+        app.choose_shape(ShapeKind::Square);
+        drag(app, Point::new(200., 30.), Point::new(100., 10.));
         app.session().document.validate().unwrap();
+        let page = &app.page().properties;
+        let page = Rect::new(0., 0., page.width, page.height);
+        assert_eq!(shapes(app).len(), 9);
+        assert!(shapes(app).iter().flat_map(|s| &s.vertices).all(|p| page.contains(*p)));
         app.undo();
-        assert_eq!(shapes(app).len(), 7);
-        app.clear_selection();
-        assert_eq!(app.tool, Tool::Pen);
+        assert_eq!(shapes(app).len(), 8);
+        // Dragging the placed shape moves it; pressing away from it returns
+        // to placing the same kind.
+        app.choose_shape(ShapeKind::Diamond);
+        drag(app, Point::new(400., 400.), Point::new(500., 500.));
+        drag(app, Point::new(450., 450.), Point::new(470., 450.));
+        assert_eq!(shapes(app).len(), 9);
+        drag(app, Point::new(100., 600.), Point::new(100., 600.));
+        assert_eq!((app.tool, app.shape_kind), (Tool::Shape, Some(ShapeKind::Diamond)));
+        assert!(app.session().selection.is_empty());
+        drag(app, Point::new(100., 600.), Point::new(200., 700.));
+        assert_eq!(shapes(app).len(), 10);
+        // Choosing the tool itself returns to freehand drawing.
+        app.set_tool(Tool::Shape);
+        assert_eq!(app.shape_kind, None);
     });
 }

@@ -11,15 +11,18 @@ struct JoinCandidate {
     points: Vec<Point>,
     sources: Vec<Id>,
 }
-/// Outline of a ready-made `kind` filling `r`, in the vertex layout the
-/// freehand fitter produces. Lines and arrows run diagonally so both axes
-/// stay resizable.
-fn template(kind: ShapeKind, r: Rect) -> Vec<Point> {
+/// Shortest drag, in screen pixels, that places a shape; less is a tap.
+const MIN_SHAPE_DRAG: f32 = 4.;
+/// Outline of a ready-made `kind` dragged from `start` to `end`, in the
+/// vertex layout the freehand fitter produces. Lines and arrows run between
+/// the two points; other shapes fill the box they span.
+fn template(kind: ShapeKind, start: Point, end: Point) -> Vec<Point> {
+    let r = Rect::from_points([start, end]);
     let c = r.center();
     let (l, t, rt, b) = (r.min.x, r.min.y, r.max.x, r.max.y);
     match kind {
         ShapeKind::Arrow => {
-            let (tail, tip) = (Point::new(l, b), Point::new(rt, t));
+            let (tail, tip) = (start, end);
             let length = tail.distance(tip).max(0.001);
             let axis = Point::new((tip.x - tail.x) / length, (tip.y - tail.y) / length);
             let (depth, half) = (length * 0.2, length * 0.12);
@@ -56,61 +59,72 @@ fn template(kind: ShapeKind, r: Rect) -> Vec<Point> {
             r.min,
         ],
         ShapeKind::Line | ShapeKind::Arc | ShapeKind::Polyline => {
-            vec![Point::new(l, b), Point::new(rt, t)]
+            vec![start, end]
         }
     }
 }
 impl Controller {
-    /// Add a ready-made shape in the middle of the visible page, in the
-    /// current ink, selected so it can be moved and resized at once.
-    pub fn add_shape(&mut self, kind: ShapeKind) {
+    /// Use the shape tool to place ready-made shapes of `kind`: each drag on
+    /// the page draws one and selects it, until another tool or freehand
+    /// drawing is chosen.
+    pub fn choose_shape(&mut self, kind: ShapeKind) {
         if self.read_only() {
             return;
         }
-        let viewport = self.session().viewport;
-        let view = self.view_size;
-        let properties = &self.page().properties;
-        let (infinite, page) = (
-            properties.infinite,
-            Point::new(properties.width, properties.height),
-        );
-        // A quarter of the visible canvas, whatever the zoom.
-        let mut side = (view.x.min(view.y) / viewport.zoom * 0.25).max(24.);
-        if !infinite {
-            side = side.min(page.x.min(page.y) * 0.4);
-        }
-        let size = match kind {
-            ShapeKind::Rectangle | ShapeKind::Ellipse => Point::new(side * 1.5, side),
-            _ => Point::new(side, side),
+        self.set_tool(Tool::Shape);
+        self.shape_kind = Some(kind);
+    }
+    /// The outline of the ready-made shape being dragged, or `None` while the
+    /// drag is too small to place one.
+    pub fn dragged_shape(&self) -> Option<Vec<Point>> {
+        let Some(Interaction::Shape { kind, start, end }) = &self.interaction else {
+            return None;
         };
-        let center = viewport.to_document(Point::new(view.x / 2., view.y / 2.));
-        let place = |shift: f32| {
-            let mut at = Point::new(
-                center.x - size.x / 2. + shift,
-                center.y - size.y / 2. + shift,
-            );
-            if !infinite {
-                at.x = at.x.clamp(0., (page.x - size.x).max(0.));
-                at.y = at.y.clamp(0., (page.y - size.y).max(0.));
+        self.shape_between(*kind, *start, *end)
+    }
+    fn shape_between(&self, kind: ShapeKind, start: Point, end: Point) -> Option<Vec<Point>> {
+        let (dx, dy) = (end.x - start.x, end.y - start.y);
+        let least = MIN_SHAPE_DRAG / self.session().viewport.zoom;
+        let end = match kind {
+            ShapeKind::Line | ShapeKind::Arrow => {
+                if start.distance(end) < least {
+                    return None;
+                }
+                end
             }
-            Rect::new(at.x, at.y, size.x, size.y)
+            ShapeKind::Square | ShapeKind::Circle => {
+                // The longer side of the drag, as far as the page has room.
+                let side = dx.abs().max(dy.abs());
+                let corner = |side: f32| {
+                    Point::new(start.x + side.copysign(dx), start.y + side.copysign(dy))
+                };
+                let room = self.clamp_to_page(corner(side));
+                let side = (room.x - start.x).abs().min((room.y - start.y).abs());
+                if side < least {
+                    return None;
+                }
+                corner(side)
+            }
+            _ => {
+                if dx.abs().min(dy.abs()) < least {
+                    return None;
+                }
+                end
+            }
         };
-        // Shapes added one after another step aside instead of stacking.
-        let step = 16. / viewport.zoom;
-        let taken = |r: Rect| {
-            self.page().objects.values().any(|o| {
-                matches!(o.as_ref(), Object::Shape(_))
-                    && o.bounds().center().distance(r.center()) < step / 2.
-            })
+        Some(template(kind, start, end))
+    }
+    /// Add the ready-made shape dragged from `start` to `end` in the current
+    /// ink, selected so it can be adjusted. Pressing away from it returns to
+    /// the shape tool.
+    pub(crate) fn place_shape(&mut self, kind: ShapeKind, start: Point, end: Point) {
+        let Some(vertices) = self.shape_between(kind, start, end) else {
+            return;
         };
-        let rect = (0..12)
-            .map(|i| place(i as f32 * step))
-            .find(|r| !taken(*r))
-            .unwrap_or_else(|| place(0.));
         let shape = Shape {
             id: Id::new_v4(),
             kind,
-            vertices: template(kind, rect),
+            vertices,
             style: self.style.clone(),
             transform: Transform::default(),
             source_strokes: vec![],

@@ -28,6 +28,12 @@ pub enum Interaction {
         start: Point,
         end: Point,
     },
+    /// A ready-made shape being dragged out with the shape tool.
+    Shape {
+        kind: ShapeKind,
+        start: Point,
+        end: Point,
+    },
     Move {
         start: Point,
         end: Point,
@@ -188,8 +194,13 @@ impl Controller {
         if tool == Tool::Pen {
             self.begin_bootstrap_writing();
         }
-        self.interaction = match tool {
-            Tool::Pen | Tool::Shape => {
+        self.interaction = match (tool, self.shape_kind) {
+            (Tool::Shape, Some(kind)) => Some(Interaction::Shape {
+                kind,
+                start: p,
+                end: p,
+            }),
+            (Tool::Pen | Tool::Shape, _) => {
                 let mut builder = StrokeBuilder::new(self.style.clone());
                 builder.push(event.sample(p));
                 Some(Interaction::Ink {
@@ -201,27 +212,27 @@ impl Controller {
                     suppress_tap: dismiss_selection,
                 })
             }
-            Tool::Eraser => Some(Interaction::Erase {
+            (Tool::Eraser, _) => Some(Interaction::Erase {
                 ids: HashSet::new(),
                 last: p,
                 fragments: HashMap::new(),
             }),
-            Tool::Lasso | Tool::Rectangle if selection_hit => {
+            (Tool::Lasso | Tool::Rectangle, _) if selection_hit => {
                 Some(Interaction::Move { start: p, end: p })
             }
-            Tool::Lasso => {
+            (Tool::Lasso, _) => {
                 self.session_mut().selection.clear();
                 Some(Interaction::Lasso { points: vec![p] })
             }
-            Tool::Rectangle => {
+            (Tool::Rectangle, _) => {
                 self.session_mut().selection.clear();
                 Some(Interaction::Rectangle { start: p, end: p })
             }
-            Tool::Text => {
+            (Tool::Text, _) => {
                 self.pending_text = Some(p);
                 None
             }
-            Tool::Hand => None,
+            (Tool::Hand, _) => None,
         };
         true
     }
@@ -368,7 +379,7 @@ impl Controller {
         self.temporary_selection = true;
         self.clear_ink_draft(stroke);
     }
-    fn clamp_to_page(&self, p: Point) -> Point {
+    pub(crate) fn clamp_to_page(&self, p: Point) -> Point {
         let properties = &self.page().properties;
         if properties.infinite {
             p
@@ -452,6 +463,7 @@ impl Controller {
             }
             Interaction::Lasso { points } => push_lasso_point(points, p),
             Interaction::Rectangle { end, .. }
+            | Interaction::Shape { end, .. }
             | Interaction::Move { end, .. }
             | Interaction::Resize { end, .. }
             | Interaction::Rotate { end, .. } => *end = p,
@@ -511,6 +523,7 @@ impl Controller {
                 Interaction::Move { end, .. }
                 | Interaction::Resize { end, .. }
                 | Interaction::Rotate { end, .. }
+                | Interaction::Shape { end, .. }
                 | Interaction::Rectangle { end, .. } => *end = p,
                 _ => {}
             }
@@ -551,6 +564,7 @@ impl Controller {
             Interaction::Rectangle { start, end } => {
                 self.select_rectangle(Rect::from_points([start, end]))
             }
+            Interaction::Shape { kind, start, end } => self.place_shape(kind, start, end),
             Interaction::Move { start, end } => self.transform_selection(
                 Transform::translate(end.x - start.x, end.y - start.y),
                 "Move selection",

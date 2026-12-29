@@ -170,6 +170,8 @@ pub struct Controller {
 
     // Editing state for the active document.
     pub tool: Tool,
+    /// The ready-made shape the shape tool places; `None` draws freehand.
+    pub shape_kind: Option<ShapeKind>,
     pub style: PenStyle,
     pub settings: Settings,
     pub interaction: Option<Interaction>,
@@ -416,6 +418,7 @@ impl Controller {
             sessions,
             active,
             tool: initial_tool,
+            shape_kind: None,
             temporary_selection: false,
             select_morph: None,
             selection_return_tool: Tool::Pen,
@@ -569,6 +572,7 @@ impl Controller {
         }
         self.finish();
         self.tool = tool;
+        self.shape_kind = None;
         self.temporary_selection = false;
         self.selection_return_tool = Tool::Pen;
         self.read_only_return_tool = None;
