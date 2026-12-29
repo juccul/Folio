@@ -193,6 +193,23 @@ impl WheelTool {
             _ => None,
         }
     }
+    /// The pen type the generic `Pen` slot switches to: the current one, or
+    /// the most recent (last in `recent`) when the current one is the
+    /// highlighter or has a slot of its own.
+    fn pen_ink(tools: &[Self], current: InkTool, recent: &[InkTool]) -> InkTool {
+        let writes = |ink: &InkTool| *ink != InkTool::Highlighter;
+        let own_slot = |ink: &InkTool| tools.iter().any(|slot| slot.ink_tool() == Some(*ink));
+        let candidates = || {
+            std::iter::once(current)
+                .chain(recent.iter().rev().copied())
+                .chain(Self::PEN_TYPES.into_iter().filter_map(Self::ink_tool))
+                .filter(writes)
+        };
+        candidates()
+            .find(|ink| !own_slot(ink))
+            .or_else(|| candidates().next())
+            .unwrap_or(InkTool::Ballpoint)
+    }
     /// Icon representing this slot, given the current pen type and selection mode.
     pub(super) fn icon(self, current_ink: InkTool, selection: Tool) -> Icon {
         match self {
@@ -418,6 +435,13 @@ impl NotesView {
         self.menu_focus = Some(current.key().into());
         cx.notify();
     }
+    /// The pen type the wheel's generic `Pen` slot switches to.
+    fn wheel_pen_ink(&self, tools: &[WheelTool]) -> InkTool {
+        // Saved styles are ordered by last use.
+        let styles = &self.controller.settings.tool_styles;
+        let recent: Vec<_> = styles.iter().map(|style| style.tool).collect();
+        WheelTool::pen_ink(tools, self.controller.style.tool, &recent)
+    }
     /// Choose a tool from the wheel through the toolbar's switching policy.
     fn choose_wheel_tool(&mut self, slot: WheelTool, window: &mut Window, cx: &mut Context<Self>) {
         self.tool_wheel = None;
@@ -425,7 +449,12 @@ impl NotesView {
         if !self.controller.read_only()
             || matches!(tool, Tool::Hand | Tool::Lasso | Tool::Rectangle)
         {
-            if let Some(ink) = slot.ink_tool() {
+            let ink = if slot == WheelTool::Pen {
+                Some(self.wheel_pen_ink(&self.wheel_tools()))
+            } else {
+                slot.ink_tool()
+            };
+            if let Some(ink) = ink {
                 if ink == InkTool::Highlighter
                     && self.controller.style.tool != InkTool::Highlighter
                 {
@@ -490,6 +519,7 @@ impl NotesView {
         let icon_size = if count > 8 { 20. * size } else { 22. * size };
         let hub = layout.hub * size;
         let current_ink = self.controller.style.tool;
+        let pen_ink = self.wheel_pen_ink(&tools);
         let current = WheelTool::active_in(
             &tools,
             self.controller.tool,
@@ -550,7 +580,7 @@ impl NotesView {
                     }
                 }),
             });
-            let kind = slot.icon(current_ink, self.selection_tool);
+            let kind = slot.icon(pen_ink, self.selection_tool);
             let color = if !enabled {
                 theme.muted
             } else if lit > 0.5 {
@@ -870,6 +900,23 @@ mod tests {
         // Every wheel tool has a saved name the app crate knows.
         let names: Vec<_> = WheelTool::ALL.map(WheelTool::slug).into();
         assert_eq!(names, folio_app::WHEEL_TOOLS);
+    }
+    #[test]
+    fn pen_slot_leaves_the_highlighter_and_pen_types_with_their_own_slot() {
+        use InkTool::*;
+        let tools = [WheelTool::Pen, WheelTool::Eraser, WheelTool::Highlighter];
+        let recent = [Pencil, Fountain, Highlighter];
+        assert_eq!(WheelTool::pen_ink(&tools, Highlighter, &recent), Fountain);
+        assert_eq!(WheelTool::pen_ink(&tools, Highlighter, &[]), Ballpoint);
+        assert_eq!(WheelTool::pen_ink(&tools, Marker, &recent), Marker);
+        let tools = [WheelTool::Pen, WheelTool::Fountain];
+        assert_eq!(WheelTool::pen_ink(&tools, Fountain, &recent), Pencil);
+        // With a slot for every pen type, Pen keeps the current one.
+        assert_eq!(WheelTool::pen_ink(&WheelTool::ALL, Marker, &recent), Marker);
+        assert_eq!(
+            WheelTool::pen_ink(&WheelTool::ALL, Highlighter, &recent),
+            Fountain
+        );
     }
     #[test]
     fn wheel_stays_inside_the_window() {
