@@ -12,6 +12,9 @@
   <launchable type="desktop-id">io.github.folio.Notes.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="0.3.4" date="2026-12-29">
+      <description><p>Shapes from the menu are placed by dragging them to size, the tool wheel chooses a tool when you let go of its button, and its Pen slot no longer keeps the highlighter.</p></description>
+    </release>
     <release version="0.3.3" date="2026-12-22">
       <description><p>A Shapes button in the toolbar adds lines, arrows, rectangles, circles and more with a click, and snapped shapes no longer show the original pen stroke on top.</p></description>
     </release>

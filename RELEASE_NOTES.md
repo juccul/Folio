@@ -1,3 +1,15 @@
+# Folio 0.3.4
+
+Both Linux and Windows move to 0.3.4 together with shapes you draw to size and a quicker, fixed tool wheel.
+
+- **Shapes by dragging**: choosing a shape from the Shapes menu no longer inserts it right away. Drag on the page to place it at the size you want, with a live preview; it is then selected to move, resize or rotate. Drag elsewhere to draw another.
+- **Tool wheel, hold and release**: hold W, the pen's lower button or a pad button set to the wheel, point at a tool and let go to choose it. A quick press still leaves the wheel open to click or tap.
+- **Tool wheel, Pen**: choosing Pen after the highlighter now returns to the last pen you wrote with, instead of keeping the highlighter.
+
+Windows x64 setup EXE and portable ZIP, Linux x86_64 Flatpak (signed remote and bundle), Linux desktop archive, signed `folio-update.json`, checksums and complete corresponding source.
+
+Database schema remains 6 and document format remains 4. See [UPDATES.md](UPDATES.md) for installation and recovery.
+
 # Folio 0.3.3
 
 Both Linux and Windows move to 0.3.3 together with a shapes menu and a fix for snapped shapes.
